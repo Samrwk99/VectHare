@@ -8,7 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // Mock dependencies - paths relative to the module under test (core/world-info-integration.js)
-vi.mock('../core/../../../../extensions.js', () => ({
+vi.mock('../../../../extensions.js', () => ({
     extension_settings: {},
     getContext: vi.fn(() => ({
         chat: [],
@@ -18,7 +18,7 @@ vi.mock('../core/../../../../extensions.js', () => ({
     })),
 }));
 
-vi.mock('../core/../../../../../script.js', () => ({
+vi.mock('../../../../../script.js', () => ({
     setExtensionPrompt: vi.fn(),
     getCurrentChatId: vi.fn(() => 'chat123'),
 }));
@@ -47,6 +47,14 @@ vi.mock('../core/constants.js', () => ({
     EXTENSION_PROMPT_TAG: 'vecthare_world_info',
 }));
 
+// VH-037: the collection registry now lives in VectHare's owned state, not in
+// settings. These tests still describe it as settings.vecthare_collection_registry,
+// so each wrapped call below copies that list into this mocked store first.
+const ownedState = vi.hoisted(() => ({ registry: [] }));
+vi.mock('../core/vecthare-store.js', () => ({
+    vecthareState: vi.fn(() => ownedState),
+}));
+
 vi.mock('../core/conditional-activation.js', () => ({
     buildSearchContext: vi.fn(() => ({
         recentMessages: [],
@@ -55,22 +63,30 @@ vi.mock('../core/conditional-activation.js', () => ({
     })),
 }));
 
-import { getContext } from '../core/../../../../extensions.js';
-import { setExtensionPrompt, getCurrentChatId } from '../core/../../../../../script.js';
+import { getContext } from '../../../../extensions.js';
+import { setExtensionPrompt, getCurrentChatId } from '../../../../../script.js';
 import { queryCollection } from '../core/core-vector-api.js';
 import { getCollectionMeta, isCollectionEnabled, shouldCollectionActivate, applyChatCollectionPolicy } from '../core/collection-metadata.js';
 import { parseRegistryKey, buildLorebookCollectionId } from '../core/collection-ids.js';
 import { buildSearchContext } from '../core/conditional-activation.js';
 
-import {
-    getSemanticWorldInfoEntries,
-    isLorebookVectorized,
-    getLorebooksVectorizationStatus,
-    getLorebookVectorStats,
-    enhanceWorldInfoEntriesUI,
-    initializeWorldInfoIntegration,
-    applySemanticEntriesToPrompt,
-} from '../core/world-info-integration.js';
+import * as wi from '../core/world-info-integration.js';
+
+/** Wraps a function so the registry given in its settings argument is seeded into owned state. */
+function seedingRegistry(fn) {
+    return (...args) => {
+        const settings = args.find(a => a && typeof a === 'object' && !Array.isArray(a)
+            && Object.prototype.hasOwnProperty.call(a, 'vecthare_collection_registry'));
+        ownedState.registry = settings ? [...settings.vecthare_collection_registry] : [];
+        return fn(...args);
+    };
+}
+const getSemanticWorldInfoEntries = seedingRegistry(wi.getSemanticWorldInfoEntries);
+const isLorebookVectorized = seedingRegistry(wi.isLorebookVectorized);
+const getLorebooksVectorizationStatus = seedingRegistry(wi.getLorebooksVectorizationStatus);
+const getLorebookVectorStats = seedingRegistry(wi.getLorebookVectorStats);
+const enhanceWorldInfoEntriesUI = seedingRegistry(wi.enhanceWorldInfoEntriesUI);
+const { initializeWorldInfoIntegration, applySemanticEntriesToPrompt } = wi;
 
 // ============================================================================
 // getSemanticWorldInfoEntries Tests
@@ -671,11 +687,11 @@ describe('initializeWorldInfoIntegration', () => {
         initializeWorldInfoIntegration();
 
         expect(window.VectHare_WorldInfo).toBeDefined();
-        expect(window.VectHare_WorldInfo.getSemanticEntries).toBe(getSemanticWorldInfoEntries);
-        expect(window.VectHare_WorldInfo.isLorebookVectorized).toBe(isLorebookVectorized);
-        expect(window.VectHare_WorldInfo.getVectorizationStatus).toBe(getLorebooksVectorizationStatus);
-        expect(window.VectHare_WorldInfo.getVectorStats).toBe(getLorebookVectorStats);
-        expect(window.VectHare_WorldInfo.enhanceEntriesUI).toBe(enhanceWorldInfoEntriesUI);
+        expect(window.VectHare_WorldInfo.getSemanticEntries).toBe(wi.getSemanticWorldInfoEntries);
+        expect(window.VectHare_WorldInfo.isLorebookVectorized).toBe(wi.isLorebookVectorized);
+        expect(window.VectHare_WorldInfo.getVectorizationStatus).toBe(wi.getLorebooksVectorizationStatus);
+        expect(window.VectHare_WorldInfo.getVectorStats).toBe(wi.getLorebookVectorStats);
+        expect(window.VectHare_WorldInfo.enhanceEntriesUI).toBe(wi.enhanceWorldInfoEntriesUI);
     });
 });
 
