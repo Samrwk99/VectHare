@@ -22,7 +22,7 @@ import { stripGeneratedKeywordSuffix } from '../utils/keyword-suffix.js';
 import { applyPromptRegexToMemories, loadMemoryRegexEngine } from './memory-regex.js';
 import { clampBatchSize } from './collection-defaults.js';
 import { LIVE_CHAT_STRATEGIES } from './content-types.js';
-import { estimateContextLine, messagesDisplacedBy, countTokens, armContextLine, disarmContextLine, isTextCompletion, MAX_DEPTH } from './context-line.js';
+import { estimateContextLine, messagesDisplacedBy, countTokens, armContextLine, disarmContextLine, normalGenerationInFlight, isTextCompletion, MAX_DEPTH } from './context-line.js';
 import {
     getSavedHashes,
     insertVectorItems,
@@ -4743,11 +4743,33 @@ export async function rearrangeChat(chat, settings, type, contextSize = null) {
     return undefined;
 }
 
+/** Removes VectHare's memories from SillyTavern's prompt (main tag and per-position tags). */
+function clearVecthareInjections(settings) {
+    setExtensionPrompt(EXTENSION_PROMPT_TAG, '', settings.position, settings.depth, false);
+    // position-specific tags (max 10 should be more than enough)
+    for (let i = 0; i < 10; i++) {
+        const posTag = `${EXTENSION_PROMPT_TAG}_pos${i}`;
+        if (extension_prompts[posTag]) {
+            setExtensionPrompt(posTag, '', 0, 0, false);
+        }
+    }
+}
+
 async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, contextSize = null) {
-    // Background (quiet) generations - Summarize and the like - carry their own
-    // instruction and response length: their prompt is not recorded or measured.
-    if (type === 'quiet') disarmContextLine();
-    else armContextLine(type || 'normal', contextSize);
+    if (type === 'quiet') {
+        // Background (quiet) generations - Summarize and the like - recall no
+        // memories, and the previous reply's are cleared so they are not sent
+        // with them (VH-141). Their prompt (own instruction, own response
+        // length) is not recorded or measured (VH-139). A normal reply whose
+        // prompt is still being built keeps its memories.
+        if (!normalGenerationInFlight()) {
+            disarmContextLine();
+            clearVecthareInjections(settings);
+        }
+        console.debug('VectHare: Skipping quiet prompt');
+        return;
+    }
+    armContextLine(type || 'normal', contextSize);
     vhLog(`🐰 VectHare: rearrangeChat called (type: ${type}, chat length: ${chat?.length || 0})`);
     // VH-109: pick up other tabs' changes first (one small request). A tab
     // whose copy of the store is out of date looked for a collection another
@@ -4759,11 +4781,6 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
 
     try {
         // === EARLY EXITS ===
-        if (type === 'quiet') {
-            console.debug('VectHare: Skipping quiet prompt');
-            return;
-        }
-
         // C11: remember which chat this retrieval is for. Retrieval awaits the
         // network several times; if the user switched chats meanwhile, the result
         // belongs to the old chat and must not be injected into the new one.
@@ -4775,14 +4792,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
             : (getCurrentChatId() === startChatId && chatSwitchGeneration === startGeneration));
 
         // Clear extension prompts (main + any position-specific tags from previous run)
-        setExtensionPrompt(EXTENSION_PROMPT_TAG, '', settings.position, settings.depth, false);
-        // Clear position-specific tags (max 10 should be more than enough)
-        for (let i = 0; i < 10; i++) {
-            const posTag = `${EXTENSION_PROMPT_TAG}_pos${i}`;
-            if (extension_prompts[posTag]) {
-                setExtensionPrompt(posTag, '', 0, 0, false);
-            }
-        }
+        clearVecthareInjections(settings);
 
         if (!getCurrentChatId() || !Array.isArray(chat)) {
             console.debug('VectHare: No chat selected');

@@ -44,6 +44,7 @@ let armed = false;
 let record = null;
 // The context size of the generation being built (from the generate interceptor).
 let armedBudget = null;
+let armedAt = 0;
 
 // VH-138: measurement of the last prompt (also kept in the chat's metadata, so
 // it survives a reload), per speaking character: in a group chat each card
@@ -85,7 +86,18 @@ export function noteGenerationType(type, dryRun = false) {
 export function armContextLine(type, contextSize = null) {
     noteGenerationType(type);
     armed = true;
+    armedAt = Date.now();
     armedBudget = contextSize > 0 ? Number(contextSize) : null;
+}
+
+/**
+ * A normal reply has recalled its memories and SillyTavern is still building
+ * its prompt (the generate interceptor ran, GENERATE_AFTER_DATA not yet). A
+ * background generation may start meanwhile; it must not touch that reply's
+ * memories. A minute at most, in case a generation was abandoned.
+ */
+export function normalGenerationInFlight() {
+    return armed && Date.now() - armedAt < 60_000;
 }
 
 /** A background (quiet) generation: its prompt is not recorded or measured. */
