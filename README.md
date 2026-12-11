@@ -205,6 +205,7 @@ That's it! VectHare will be downloaded and enabled automatically.
 1. Open **VectHare Settings** (🐰 icon in the extensions panel)
 2. Select your embedding provider (Transformers, OpenAI, Ollama, BananaBread, etc.)
 3. Configure API keys if using cloud providers
+4. **llama.cpp:** set **Max tokens per text** to your server's batch size (`-ub`, 4096 by default here). A memory or search text longer than that is embedded in parts and combined (length-weighted average); the memory itself stays one piece. This needs the Similharity plugin.
 
 ### Step 3: Install the Similharity Plugin
 

@@ -595,6 +595,8 @@ export class StandardBackend extends VectorBackend {
                 text: newText,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings),
             }),
         });
 

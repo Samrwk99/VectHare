@@ -95,6 +95,8 @@ const defaultSettings = {
     cohere_model: 'embed-english-v3.0',
     ollama_model: 'mxbai-embed-large',
     ollama_keep: false,
+    // VH-142: llama.cpp's physical batch size (tokens); longer texts are embedded in parts
+    llamacpp_max_tokens: 4096,
     vllm_model: '',
     webllm_model: '',
     google_model: 'text-embedding-005',

@@ -1,4 +1,5 @@
 import { escapeHtml } from '../utils/html.js';
+import { llamaCppMaxTokens } from '../backends/provider-params.js';
 import { vhLog } from '../utils/log.js';
 /**
  * ============================================================================
@@ -454,6 +455,11 @@ export function renderSettings(containerId, settings, callbacks) {
                                     <i class="fa-solid fa-info-circle"></i>
                                     LlamaCPP requires the --embedding flag to be enabled. Restart your server with this flag if not already set.
                                 </small>
+                                <label for="vecthare_llamacpp_max_tokens" style="margin-top: 8px;">
+                                    <small>Max tokens per text:</small>
+                                </label>
+                                <input type="number" id="vecthare_llamacpp_max_tokens" class="vecthare-input" min="16" step="1" placeholder="4096" style="width: 110px;" />
+                                <small class="vecthare_hint">Your llama.cpp server's batch size (-ub). Longer texts are embedded in parts and combined; the memory itself is unchanged. Needs the Similharity plugin.</small>
                             </div>
 
                             <!-- OpenAI Model -->
@@ -3125,6 +3131,20 @@ function bindSettingsEvents(settings, callbacks) {
             settings.debug_logging = $(this).prop('checked');
             applySettingsSnapshot(settings);
             saveSettingsDebounced();
+        });
+
+    // VH-142: llama.cpp's physical batch size
+    $('#vecthare_llamacpp_max_tokens')
+        .val(llamaCppMaxTokens(settings))
+        .on('change', function() {
+            const value = Number($(this).val());
+            if (Number.isInteger(value) && value >= 16) {
+                settings.llamacpp_max_tokens = value;
+                applySettingsSnapshot(settings);
+                saveSettingsDebounced();
+            } else {
+                $(this).val(llamaCppMaxTokens(settings));
+            }
         });
 
     $('#vecthare_ollama_keep')

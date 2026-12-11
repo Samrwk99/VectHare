@@ -1,4 +1,5 @@
 import { itemMetadata } from './item-metadata.js';
+import { getProviderSpecificParams } from './provider-params.js';
 import { readInitResponse } from './init-response.js';
 import { vhLog } from '../utils/log.js';
 /**
@@ -53,7 +54,9 @@ export class MilvusBackend extends VectorBackend {
                 body: JSON.stringify({
                     text: 'test',
                     source: settings.source || 'transformers',
-                    model: getModelFromSettings(settings)
+                    model: getModelFromSettings(settings),
+                    // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                    ...getProviderSpecificParams(settings, false),
                 }),
             });
 
@@ -227,6 +230,8 @@ export class MilvusBackend extends VectorBackend {
                 ...v2Extra,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 limit: VECTOR_LIST_LIMIT,
                 allHashes: true, // VH-027: every hash, not the first VECTOR_LIST_LIMIT
                 filters: scopeFilters, // Filter by tenant
@@ -272,6 +277,8 @@ export class MilvusBackend extends VectorBackend {
                 })),
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 filters: scopeFilters, // Pass multitenancy info
                 tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
             }),
@@ -311,6 +318,8 @@ export class MilvusBackend extends VectorBackend {
                 hashes: hashes,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 filters: scopeFilters,
                 tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
             }),
@@ -340,6 +349,8 @@ export class MilvusBackend extends VectorBackend {
                 threshold: 0.0,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, true),
                 filters: scopeFilters,
                 tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
             }),
@@ -386,6 +397,8 @@ export class MilvusBackend extends VectorBackend {
                         threshold: threshold,
                         source: settings.source || 'transformers',
                         model: getModelFromSettings(settings),
+                        // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                        ...getProviderSpecificParams(settings, true),
                         filters: scopeFilters,
                         tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
                     }),
@@ -430,6 +443,8 @@ export class MilvusBackend extends VectorBackend {
                 ...v2Extra,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 filters: scopeFilters, // Purge specific tenant
                 tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
             }),
@@ -470,6 +485,8 @@ export class MilvusBackend extends VectorBackend {
             ...(v2Extra.storage ? { storage: JSON.stringify(v2Extra.storage) } : {}),
             source: settings.source || 'transformers',
             model: getModelFromSettings(settings),
+            // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+            ...getProviderSpecificParams(settings, false),
             // Without a scope the plugin refuses the lookup (it would otherwise
             // return another collection's chunk with the same hash). 9c: a v2
             // request is scoped by the plugin from its storage.
@@ -507,6 +524,8 @@ export class MilvusBackend extends VectorBackend {
                 ...v2Extra,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 hashes,
                 filters: scopeFilters,
                 tenantCollectionId: tenantId,
@@ -537,6 +556,8 @@ export class MilvusBackend extends VectorBackend {
                 ...v2Extra,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 offset: options.offset || 0,
                 limit: options.limit || 100,
                 includeVectors: options.includeVectors || false,
@@ -571,6 +592,8 @@ export class MilvusBackend extends VectorBackend {
                 text: newText,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 filters: scopeFilters,
                 tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
             }),
@@ -601,6 +624,8 @@ export class MilvusBackend extends VectorBackend {
                 metadata: metadata,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 filters: scopeFilters,
                 tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
             }),
@@ -630,6 +655,8 @@ export class MilvusBackend extends VectorBackend {
                 ...v2Extra,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 filters: scopeFilters,
                 tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
             }),
@@ -692,6 +719,8 @@ export class MilvusBackend extends VectorBackend {
             threshold: 0.0,
             source: settings.source || 'transformers',
             model: getModelFromSettings(settings),
+            // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+            ...getProviderSpecificParams(settings, true),
             filters: scopeFilters,
             tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
             // Hybrid-specific parameters

@@ -1,4 +1,5 @@
 import { itemMetadata } from './item-metadata.js';
+import { getProviderSpecificParams } from './provider-params.js';
 import { vhLog } from '../utils/log.js';
 /**
  * ============================================================================
@@ -103,6 +104,8 @@ export class LanceDBBackend extends VectorBackend {
                 collectionId: actualCollectionId,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 limit: VECTOR_LIST_LIMIT,
                 allHashes: true, // VH-027: every hash, not the first VECTOR_LIST_LIMIT
             }),
@@ -142,6 +145,8 @@ export class LanceDBBackend extends VectorBackend {
                 })),
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
             }),
         });
 
@@ -164,6 +169,8 @@ export class LanceDBBackend extends VectorBackend {
                 hashes: hashes,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
             }),
         });
 
@@ -189,6 +196,8 @@ export class LanceDBBackend extends VectorBackend {
                 threshold: 0.0,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, true),
             }),
         });
 
@@ -230,7 +239,9 @@ export class LanceDBBackend extends VectorBackend {
                         topK: topK,
                         threshold: threshold,
                         source: settings.source || 'transformers',
-                model: getModelFromSettings(settings),
+                        model: getModelFromSettings(settings),
+                        // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                        ...getProviderSpecificParams(settings, true),
                     }),
                 });
 
@@ -270,6 +281,8 @@ export class LanceDBBackend extends VectorBackend {
                 collectionId: actualCollectionId,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
             }),
         });
 
@@ -302,7 +315,9 @@ export class LanceDBBackend extends VectorBackend {
             backend: BACKEND_TYPE,
             collectionId: actualCollectionId,
             source: settings.source || 'transformers',
-                model: getModelFromSettings(settings),
+            model: getModelFromSettings(settings),
+            // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+            ...getProviderSpecificParams(settings, false),
         }), {
             headers: getRequestHeaders(),
         });
@@ -331,6 +346,8 @@ export class LanceDBBackend extends VectorBackend {
                 collectionId: actualCollectionId,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 hashes,
             }),
         });
@@ -356,6 +373,8 @@ export class LanceDBBackend extends VectorBackend {
                 collectionId: actualCollectionId,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
                 offset: options.offset || 0,
                 limit: options.limit || 100,
                 includeVectors: options.includeVectors || false,
@@ -385,6 +404,8 @@ export class LanceDBBackend extends VectorBackend {
                 text: newText,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
             }),
         });
 
@@ -410,6 +431,8 @@ export class LanceDBBackend extends VectorBackend {
                 metadata: metadata,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
             }),
         });
 
@@ -434,6 +457,8 @@ export class LanceDBBackend extends VectorBackend {
                 collectionId: actualCollectionId,
                 source: settings.source || 'transformers',
                 model: getModelFromSettings(settings),
+                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+                ...getProviderSpecificParams(settings, false),
             }),
         });
 

@@ -10,6 +10,20 @@ import { textgen_types, textgenerationwebui_settings } from '../../../../textgen
 import { oai_settings } from '../../../../openai.js';
 import { secret_state } from '../../../../secrets.js';
 
+/** VH-142: llama.cpp's physical batch size; the default when unset. */
+export const LLAMACPP_DEFAULT_MAX_TOKENS = 4096;
+
+/**
+ * VH-142: the most tokens llama.cpp embeds in one text ("Max tokens per text",
+ * llama.cpp's physical batch size). The plugin embeds longer texts in parts.
+ * @param {object} settings
+ * @returns {number}
+ */
+export function llamaCppMaxTokens(settings) {
+    const value = Number(settings?.llamacpp_max_tokens);
+    return Number.isInteger(value) && value >= 16 ? value : LLAMACPP_DEFAULT_MAX_TOKENS;
+}
+
 /**
  * Build provider-specific parameters for API requests.
  * @param {object} settings - VectHare settings
@@ -42,6 +56,7 @@ export function getProviderSpecificParams(settings, isQuery = false) {
                 ? settings.alt_endpoint_url
                 : textgenerationwebui_settings.server_urls[textgen_types.LLAMACPP];
             vhLog(`VectHare DEBUG llamacpp: use_alt_endpoint=${settings.use_alt_endpoint}, alt_endpoint_url="${settings.alt_endpoint_url}", ST_url="${textgenerationwebui_settings.server_urls[textgen_types.LLAMACPP]}", final apiUrl="${params.apiUrl}"`);
+            params.maxTokensPerText = llamaCppMaxTokens(settings);
             break;
 
         case 'vllm':
