@@ -53,6 +53,7 @@ vi.mock('../../../../secrets.js', () => ({
 
 // Mock providers.js
 vi.mock('../core/providers.js', () => ({
+    getValidProviderIds: vi.fn(() => ['transformers', 'openai', 'cohere', 'ollama']),
     getModelField: vi.fn((source) => {
         const modelFields = {
             openai: 'openai_model',
@@ -240,12 +241,12 @@ describe('StandardBackend', () => {
             expect(result).toEqual([12345, 67890]);
         });
 
-        it('should return empty array on 500 status', async () => {
-            fetchMock.mockResolvedValueOnce(mockFetchError(500, 'Collection not found'));
+        // VH-098: SillyTavern answers a missing collection with [] (200); a 500 is a
+        // real failure and must not read as "nothing stored".
+        it('should throw on 500 status', async () => {
+            fetchMock.mockResolvedValueOnce(mockFetchError(500, 'Internal Server Error'));
 
-            const result = await backend.getSavedHashes('test-collection', defaultSettings);
-
-            expect(result).toEqual([]);
+            await expect(backend.getSavedHashes('test-collection', defaultSettings)).rejects.toThrow('500');
         });
 
         it('should throw on other errors', async () => {
@@ -547,7 +548,7 @@ describe('LanceDBBackend', () => {
     describe('getSavedHashes', () => {
         it('should return hashes from response', async () => {
             fetchMock.mockResolvedValueOnce(mockFetchResponse({
-                items: [{ hash: 12345 }, { hash: 67890 }],
+                items: [{ hash: 12345 }, { hash: 67890 }], complete: true, // VH-027: complete hash list
             }));
 
             const result = await backend.getSavedHashes('test-collection', defaultSettings);
@@ -692,7 +693,7 @@ describe('QdrantBackend', () => {
 
     describe('multitenancy mode', () => {
         it('should use shared collection in multitenancy mode', async () => {
-            fetchMock.mockResolvedValueOnce(mockFetchResponse({ items: [] }));
+            fetchMock.mockResolvedValueOnce(mockFetchResponse({ items: [], hasMore: false, total: 0 }));
 
             const settings = { ...defaultSettings, qdrant_multitenancy: true };
             await backend.getSavedHashes('vh:chat:abc123', settings);
@@ -704,7 +705,7 @@ describe('QdrantBackend', () => {
         });
 
         it('should use separate collections in non-multitenancy mode', async () => {
-            fetchMock.mockResolvedValueOnce(mockFetchResponse({ items: [] }));
+            fetchMock.mockResolvedValueOnce(mockFetchResponse({ items: [], hasMore: false, total: 0 }));
 
             const settings = { ...defaultSettings, qdrant_multitenancy: false };
             await backend.getSavedHashes('vh:chat:abc123', settings);
@@ -955,7 +956,7 @@ describe('MilvusBackend', () => {
 
     describe('multitenancy', () => {
         it('should always use vecthare_main collection', async () => {
-            fetchMock.mockResolvedValueOnce(mockFetchResponse({ items: [] }));
+            fetchMock.mockResolvedValueOnce(mockFetchResponse({ items: [], hasMore: false, total: 0 }));
 
             await backend.getSavedHashes('vh:chat:abc123', defaultSettings);
 
