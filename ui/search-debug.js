@@ -58,6 +58,9 @@ export function createDebugData() {
         ragIssues: [],
         // C9: chunks of this chat's collection dropped because their messages are gone
         staleChunksDropped: 0,
+        // VH-137: found by the search but dropped before the first stage below
+        skippedInContext: 0,
+        disabledDropped: 0,
         settings: {},
         stages: {
             initial: [],
@@ -895,6 +898,12 @@ function buildScoreBreakdown(chunk) {
 /**
  * Renders injection verification card - proof that injection actually happened
  */
+/** VH-137: memories the search returned, including those dropped before the first stage. */
+function foundBySearch(data) {
+    return (data.stages?.initial?.length || 0) + (data.skippedInContext || 0)
+        + (data.staleChunksDropped || 0) + (data.disabledDropped || 0);
+}
+
 /** How "already in context" was decided for this recall. */
 function describeInContextCheck(data) {
     const c = data.contextLine;
@@ -989,9 +998,21 @@ function renderCriticalFailure(data) {
 
     // Build a one-line summary of what went wrong
     const failedStage = diagnosis.find(d => d.isCause);
-    const failureSummary = failedStage
-        ? `Failed at: ${failedStage.label}`
-        : 'Unknown failure point';
+    const found = foundBySearch(data);
+    const initialCount = data.stages.initial.length;
+    const allInContext = initialCount === 0 && found > 0 && (data.skippedInContext || 0) === found;
+    const failureSummary = allInContext
+        ? 'All memories found are already in context'
+        : failedStage
+            ? `Failed at: ${failedStage.label}`
+            : 'Unknown failure point';
+    const subtitle = initialCount > 0
+        ? `${initialCount} chunks retrieved, but all were filtered out before injection`
+        : found > 0
+            ? (allInContext
+                ? `${found} found, all already in the prompt, so nothing needed injecting`
+                : `${found} found, but none were left after the checks below`)
+            : 'Vector search returned no results';
 
     return `
         <div class="vecthare-debug-critical-failure">
@@ -1002,9 +1023,7 @@ function renderCriticalFailure(data) {
                 <div>
                     <div class="vecthare-debug-critical-title">No Chunks Injected — ${escapeHtml(failureSummary)}</div>
                     <div class="vecthare-debug-critical-subtitle">
-                        ${data.stages.initial.length === 0
-                            ? 'Vector search returned no results'
-                            : `${data.stages.initial.length} chunks retrieved, but all were filtered out before injection`}
+                        ${escapeHtml(subtitle)}
                     </div>
                 </div>
             </div>
@@ -1022,7 +1041,7 @@ function renderCriticalFailure(data) {
                             <div class="vecthare-debug-diagnosis-label">
                                 ${escapeHtml(item.label)}
                                 <span class="vecthare-debug-diagnosis-status ${item.isOk ? 'status-ok' : 'status-fail'}">
-                                    ${item.isOk ? '✓ OK' : '✗ FAILED'}
+                                    ${item.isOk ? '✓ OK' : escapeHtml(item.statusText || '✗ FAILED')}
                                 </span>
                             </div>
                             <div class="vecthare-debug-diagnosis-detail">${escapeHtml(item.detail)}</div>
@@ -1052,6 +1071,51 @@ function diagnosePipeline(data) {
 
     // Step 1: Initial Vector Search
     const initialCount = data.stages.initial.length;
+    const found = foundBySearch(data);
+    if (initialCount === 0 && found > 0) {
+        // VH-137: the search did find memories; they were dropped before scoring.
+        diagnosis.push({
+            label: 'Vector Search',
+            detail: `Found ${found} ${found === 1 ? 'memory' : 'memories'}.`,
+            isCause: false,
+            isOk: true
+        });
+        const inContext = data.skippedInContext || 0;
+        if (inContext > 0) {
+            const usingSkip = data.contextLine?.skipInContext !== false && data.contextLine?.usedFor !== 'dedup depth';
+            diagnosis.push({
+                label: 'Already in Context',
+                detail: `${inContext} skipped: already in the prompt (${describeInContextCheck(data)}).`,
+                fix: usingSkip
+                    ? 'Nothing is wrong: these memories are already in the prompt. To inject them anyway, turn off "Skip memories already in context".'
+                    : 'Nothing is wrong: these memories are already in the prompt. To inject them anyway, lower Dedup Depth.',
+                statusText: 'SKIPPED',
+                isCause: true,
+                isOk: false
+            });
+        }
+        const stale = data.staleChunksDropped || 0;
+        if (stale > 0) {
+            diagnosis.push({
+                label: 'Stale Chunks',
+                detail: `${stale} dropped: the messages they were made from are no longer in the chat (deleted or edited).`,
+                fix: 'Sync the chat to vectorize the current messages.',
+                isCause: true,
+                isOk: false
+            });
+        }
+        const disabled = data.disabledDropped || 0;
+        if (disabled > 0) {
+            diagnosis.push({
+                label: 'Disabled Chunks',
+                detail: `${disabled} dropped: disabled, or a scene whose messages changed.`,
+                fix: 'Enable them (or re-create the scene) in the Database Browser.',
+                isCause: true,
+                isOk: false
+            });
+        }
+        return diagnosis;
+    }
     if (initialCount === 0) {
         diagnosis.push({
             label: 'Vector Search',
@@ -1615,7 +1679,7 @@ SETTINGS
   Already in Context: ${describeInContextCheck(d)}${d.contextPlacement?.moves?.length ? `\n  Placement: ${describePlacement(d.contextPlacement)}` : ''}
 
 PIPELINE RESULTS
-  Vector Search: ${st.initial?.length || 0} chunks retrieved
+  Vector Search: ${foundBySearch(d)} found${d.skippedInContext ? `, ${d.skippedInContext} already in context` : ''}${d.staleChunksDropped ? `, ${d.staleChunksDropped} stale` : ''}${d.disabledDropped ? `, ${d.disabledDropped} disabled` : ''}, ${st.initial?.length || 0} kept
   After Threshold: ${st.afterThreshold?.length || 0} passed (threshold: ${s.threshold})
   After Decay: ${st.afterDecay?.length || 0} survived
   After Conditions: ${st.afterConditions?.length || 0} passed

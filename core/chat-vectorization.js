@@ -3675,7 +3675,16 @@ async function queryAndMergeCollections(activeCollections, queryText, settings, 
     // freed places go to other memories. Stage 9 remains authoritative after
     // summary/group/link processing.
     const view = inContextView || buildInContextView(chat, settings, null);
-    chunksForVisualizer = chunksForVisualizer.filter(chunk => inContextReason(chunk, view) === null);
+    const beforeInContext = chunksForVisualizer.length;
+    chunksForVisualizer = chunksForVisualizer.filter(chunk => {
+        const reason = inContextReason(chunk, view);
+        if (reason === null) return true;
+        recordChunkFate(debugData, chunk.hash, 'in_context', 'dropped', reason, { collectionId: chunk.collectionId });
+        return false;
+    });
+    // VH-137: counted so Search Debug can tell "found, but already in context"
+    // apart from "the search found nothing".
+    debugData.skippedInContext = beforeInContext - chunksForVisualizer.length;
 
     chunksForVisualizer.sort((a, b) => b.score - a.score);
     // The overfetched candidates are deliberately kept here: the threshold,
@@ -4875,6 +4884,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
             }
             return true;
         });
+        debugData.disabledDropped = beforeDisabledFilter - chunks.length; // VH-137
         if (chunks.length !== beforeDisabledFilter) {
             vhLog(`VectHare: Disabled filter: ${beforeDisabledFilter} → ${chunks.length} chunks (${beforeDisabledFilter - chunks.length} disabled chunks removed)`);
             addTrace(debugData, 'disabled_filter', 'Disabled chunks removed', {
