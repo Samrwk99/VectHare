@@ -1053,8 +1053,9 @@ jQuery(async () => {
         eventSource.on(event_types.GENERATION_STARTED, (type, _params, dryRun) => noteGenerationType(type, dryRun));
     }
     if (event_types.GENERATE_AFTER_DATA) {
-        eventSource.on(event_types.GENERATE_AFTER_DATA, (_data, dryRun) => {
-            recordContextLine(dryRun);
+        eventSource.on(event_types.GENERATE_AFTER_DATA, (data, dryRun) => {
+            // the prompt is measured in the background: SillyTavern awaits this handler
+            recordContextLine(dryRun, data);
             refreshContextReadout();
         });
     }

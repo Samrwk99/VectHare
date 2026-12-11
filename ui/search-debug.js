@@ -910,7 +910,8 @@ function describeInContextCheck(data) {
     if (!c) return 'Dedup Depth';
     if (!c.skipInContext) return 'Dedup Depth';
     if (!c.known) return 'Nothing skipped (context line not known)';
-    const by = c.source === 'estimate' ? 'Estimated from the context size' : 'Context line';
+    const by = c.source === 'estimate' ? 'Estimated from the context size'
+        : c.source === 'measured' ? 'Measured from the last prompt and the current context size' : 'Context line';
     return c.limitReached
         ? `${by}: ${c.inContext} message(s) in context`
         : `${by}: limit not reached, no memories of this chat`;
@@ -919,8 +920,16 @@ function describeInContextCheck(data) {
 /** Search Debug note when the context moved the memories. */
 function describePlacement(placement) {
     const moves = placement.moves.map(m => `${m.from} → ${m.to}`).join(', ');
+    if (placement.mode === 'top-text') {
+        return `Placed at the top of the context (Text Completion: SillyTavern puts the memories just above the oldest message that fits; depth ${moves})`;
+    }
     if (placement.mode === 'top-unknown') {
         return `Top of the context is on, but the context line is not known: placed at depth 10 (${moves})`;
+    }
+    if (placement.measured) {
+        return placement.mode === 'top'
+            ? `Placed at the top of the context: depth ${moves} (${placement.inContext} message(s) fit with the memories, ${placement.memoryTokens} tokens)`
+            : `Depth capped to stay inside the context: ${moves} (only ${placement.inContext} message(s) fit with the memories; deeper memories would be cut with the oldest messages)`;
     }
     return placement.mode === 'top'
         ? `Placed at the top of the context: depth ${moves} (${placement.inContext} message(s) in context; the memories, ${placement.memoryTokens} tokens, push out the oldest few)`
