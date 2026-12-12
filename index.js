@@ -2976,6 +2976,142 @@ function refuseRedirect(response) {
     return response;
 }
 
+/*
+ * VH-142: llama.cpp embeds each text in one pass, so a text must fit in the
+ * server's physical batch size (-ub). A longer one fails with "input (N tokens)
+ * is too large to process. increase the physical batch size (current batch
+ * size: B)". Such a text is split (at paragraph, line, sentence or word breaks),
+ * each part is embedded, and the parts' vectors are averaged, weighted by their
+ * length. The stored text and everything else about the chunk are unchanged.
+ * Texts that fit are sent exactly as before; only texts that may be too long
+ * are counted, with llama.cpp's own tokenizer.
+ */
+const LLAMACPP_DEFAULT_MAX_TOKENS = 4096;
+const LLAMACPP_TOO_LARGE = /input \((\d+) tokens\) is too large to process[\s\S]*?batch size: (\d+)/;
+
+/** "Max tokens per text" sent by VectHare (llama.cpp's physical batch size). */
+function llamaCppMaxTokens(req) {
+    const value = Number(req?.body?.maxTokensPerText);
+    return Number.isInteger(value) && value >= 16 ? value : LLAMACPP_DEFAULT_MAX_TOKENS;
+}
+
+/** Tokens in `text` by llama.cpp's own tokenizer (POST /tokenize); null when it cannot be asked. */
+async function llamaCppTokenCount(text, apiUrl, directories, req) {
+    try {
+        const { trimV1 } = await import('../../src/util.js');
+        const { setAdditionalHeadersByType } = await import('../../src/additional-headers.js');
+        const { TEXTGEN_TYPES } = await import('../../src/constants.js');
+        const url = new URL(String(trimV1(apiUrl)).replace(/\/+$/, '') + '/tokenize');
+        const guard = await assertOutboundUrlAllowed(req, url);
+        const headers = {};
+        setAdditionalHeadersByType(headers, TEXTGEN_TYPES.LLAMACPP, apiUrl, directories);
+        const response = refuseRedirect(await fetch(url.toString(), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify({ content: text, add_special: true }),
+            signal: AbortSignal.timeout(30_000),
+            ...guard,
+        }));
+        if (!response.ok) return null;
+        const data = await response.json();
+        return Array.isArray(data?.tokens) ? data.tokens.length : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Splits `text` into `parts` pieces of about equal length at natural breaks. */
+function splitTextForEmbedding(text, parts) {
+    const pieces = [];
+    let rest = text;
+    for (let left = parts; left > 1 && rest.length > 1; left--) {
+        const target = Math.round(rest.length / left);
+        const slack = Math.max(20, Math.round(target * 0.25));
+        let cut = -1;
+        for (const separator of ['\n\n', '\n', '. ', '! ', '? ', '\u3002', '; ', ', ', ' ']) {
+            const at = rest.lastIndexOf(separator, target + slack);
+            if (at > 0 && at >= target - slack) {
+                cut = at + separator.length;
+                break;
+            }
+        }
+        if (cut <= 0 || cut >= rest.length) {
+            cut = target;
+            // never between the two halves of a character outside the BMP
+            const code = rest.charCodeAt(cut);
+            if (code >= 0xdc00 && code <= 0xdfff) cut++;
+        }
+        pieces.push(rest.slice(0, cut));
+        rest = rest.slice(cut);
+    }
+    pieces.push(rest);
+    return pieces.filter(piece => piece.trim().length > 0);
+}
+
+/** Length-weighted average of the parts' vectors, at the parts' own length (norm). */
+function averageVectors(parts) {
+    const dimension = parts[0].vector.length;
+    if (parts.some(part => !Array.isArray(part.vector) || part.vector.length !== dimension)) {
+        throw new Error('llama.cpp: the parts of a long text came back with different vector sizes');
+    }
+    const total = parts.reduce((sum, part) => sum + part.weight, 0) || parts.length;
+    const sum = new Array(dimension).fill(0);
+    for (const part of parts) {
+        const weight = (part.weight || 1) / total;
+        for (let i = 0; i < dimension; i++) sum[i] += part.vector[i] * weight;
+    }
+    const norm = vector => Math.sqrt(vector.reduce((acc, x) => acc + x * x, 0));
+    const meanNorm = parts.reduce((acc, part) => acc + norm(part.vector), 0) / parts.length;
+    const sumNorm = norm(sum);
+    return sumNorm > 0 ? sum.map(x => x * (meanNorm / sumNorm)) : sum;
+}
+
+/**
+ * VH-142: the vector of `text`, embedded in parts when it is longer than
+ * `maxTokens`. If llama.cpp still reports a part as too large, its own numbers
+ * (tokens, batch size) decide a finer split. All final parts are averaged once,
+ * weighted by their length.
+ * @param {string} text
+ * @param {{embed: (text: string) => Promise<number[]>, count: (text: string) => Promise<number|null>, maxTokens: number}} options
+ */
+async function llamaCppVectorWithin(text, options) {
+    const parts = await llamaCppEmbedParts(text, options, 0);
+    return parts.length === 1 ? parts[0].vector : averageVectors(parts);
+}
+
+/** The text's parts as embedded: [{ vector, weight (its length) }]; one entry when it fits. */
+async function llamaCppEmbedParts(text, options, depth) {
+    const { embed, count, maxTokens } = options;
+    // room for special tokens a model may add beyond the counted ones
+    const limit = Math.max(8, maxTokens - 4);
+    // A token is at least a third of a character (multi-byte characters), so a
+    // text of at most limit/3 characters always fits: sent without counting.
+    let tokens = null;
+    if (text.length > Math.floor(limit / 3)) {
+        tokens = await count(text);
+        if (tokens === null) tokens = Math.ceil(text.length / 3); // tokenizer unavailable: a cautious estimate
+    }
+    if (tokens === null || tokens <= limit) {
+        try {
+            return [{ vector: await embed(text), weight: text.length }];
+        } catch (error) {
+            const reported = LLAMACPP_TOO_LARGE.exec(String(error?.message || error));
+            if (!reported || depth >= 3) throw error;
+            const batch = Math.min(maxTokens, Number(reported[2]));
+            return await llamaCppSplitParts(text, Number(reported[1]), Math.max(8, batch - 4), { ...options, maxTokens: batch }, depth);
+        }
+    }
+    return await llamaCppSplitParts(text, tokens, limit, options, depth);
+}
+
+async function llamaCppSplitParts(text, tokens, limit, options, depth) {
+    const pieces = depth >= 3 ? [] : splitTextForEmbedding(text, Math.max(2, Math.ceil(tokens / limit)));
+    if (pieces.length < 2) throw new Error(`llama.cpp: a text of ${tokens} tokens could not be split to fit ${limit} tokens`);
+    const parts = [];
+    for (const piece of pieces) parts.push(...await llamaCppEmbedParts(piece, options, depth + 1));
+    return parts;
+}
+
 /**
  * Get multiple embeddings for texts from specified source
  */
@@ -3174,9 +3310,16 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req, 
             await assertOutboundUrlAllowed(req, parseProviderUrl('llama.cpp', apiUrl)); // VH-036
             // SillyTavern after 1.19.1 adds a model argument: (text, apiUrl, model,
             // directories); 1.19.1 and older take (text, apiUrl, directories).
-            return await llamaCppTakesModel()
-                ? await getLlamaCppVector(text, apiUrl, model ? String(model) : '', directories)
-                : await getLlamaCppVector(text, apiUrl, directories);
+            const takesModel = await llamaCppTakesModel();
+            const embed = part => takesModel
+                ? getLlamaCppVector(part, apiUrl, model ? String(model) : '', directories)
+                : getLlamaCppVector(part, apiUrl, directories);
+            // VH-142: a text longer than the server's batch size is embedded in parts
+            return await llamaCppVectorWithin(text, {
+                embed,
+                count: part => llamaCppTokenCount(part, apiUrl, directories, req),
+                maxTokens: llamaCppMaxTokens(req),
+            });
         }
         case 'bananabread': {
             // Legacy single-item fallback (should normally be handled by batch handler)
