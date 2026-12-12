@@ -183,7 +183,7 @@ const CLIENT_SIDE_EMBEDDING_SOURCES = ['webllm', 'koboldcpp', 'bananabread'];
  * @param {object} settings Resolved settings
  * @returns {string} Key
  */
-function queryVectorKey(settings) {
+export function queryVectorKey(settings) {
     let provider = '';
     try { provider = JSON.stringify(getProviderSpecificParams(settings, true)); } catch { provider = ''; }
     const modelField = getModelField(settings.source);

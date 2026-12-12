@@ -59,6 +59,7 @@ vi.mock('../core/constants.js', () => ({
 import {
     resetBackendHealth,
     invalidateBackendHealth,
+    isBackendAvailable,
     getAvailableBackends,
     recordQuery,
     recordInsert,
@@ -96,34 +97,58 @@ describe('Backend Manager', () => {
         });
     });
 
-    describe('resetBackendHealth', () => {
-        it('should reset specific backend without error', () => {
-            // Should not throw
-            expect(() => resetBackendHealth('standard')).not.toThrow();
+    // A Standard backend comes up healthy when SillyTavern's vector route
+    // exists; every fetch is counted so a re-check can be seen.
+    describe('health cache', () => {
+        let fetchCalls;
+        beforeEach(() => {
+            fetchCalls = 0;
+            resetBackendHealth();
+            vi.stubGlobal('fetch', vi.fn(async () => { fetchCalls++; return new Response('{}', { status: 400 }); }));
+        });
+        afterEach(() => {
+            vi.unstubAllGlobals();
+            resetBackendHealth();
         });
 
-        it('should reset all backends without error', () => {
-            // Should not throw
-            expect(() => resetBackendHealth()).not.toThrow();
+        it('keeps a healthy backend without asking the server again', async () => {
+            expect(await isBackendAvailable('standard', {})).toBe(true);
+            const after = fetchCalls;
+            expect(await isBackendAvailable('standard', {})).toBe(true);
+            expect(fetchCalls).toBe(after);
         });
 
-        it('should normalize vectra alias to standard', () => {
-            // Should not throw
-            expect(() => resetBackendHealth('vectra')).not.toThrow();
-        });
-    });
-
-    describe('invalidateBackendHealth', () => {
-        it('should invalidate without error', () => {
-            expect(() => invalidateBackendHealth('standard')).not.toThrow();
+        it('stays healthy after a refused request (HTTP 4xx, validation): the operation failed, not the backend (VH-101)', async () => {
+            await isBackendAvailable('standard', {});
+            invalidateBackendHealth('standard', Object.assign(new Error('Bad request'), { status: 400 }));
+            invalidateBackendHealth('standard', 'Original configuration missing (not verified)');
+            expect(await isBackendAvailable('standard', {})).toBe(true);
         });
 
-        it('should accept error parameter', () => {
-            expect(() => invalidateBackendHealth('standard', new Error('Test error'))).not.toThrow();
+        it.each([
+            ['a network failure', new TypeError('Failed to fetch')],
+            ['a server error status', Object.assign(new Error('boom'), { status: 503 })],
+            ['a timeout', new Error('Request timed out')],
+            ['no error given', null],
+        ])('is marked unavailable after %s', async (_label, error) => {
+            await isBackendAvailable('standard', {});
+            invalidateBackendHealth('standard', error);
+            expect(await isBackendAvailable('standard', {})).toBe(false);
         });
 
-        it('should accept string error', () => {
-            expect(() => invalidateBackendHealth('standard', 'String error')).not.toThrow();
+        it('checks again after a reset, also when reset by its alias "vectra"', async () => {
+            await isBackendAvailable('standard', {});
+            invalidateBackendHealth('standard', new TypeError('Failed to fetch'));
+            expect(await isBackendAvailable('standard', {})).toBe(false);
+            resetBackendHealth('vectra');
+            const before = fetchCalls;
+            expect(await isBackendAvailable('standard', {})).toBe(true);
+            expect(fetchCalls).toBeGreaterThan(before);
+        });
+
+        it('reports a backend whose route is missing (HTTP 404) as unavailable', async () => {
+            vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })));
+            expect(await isBackendAvailable('standard', {})).toBe(false);
         });
     });
 });

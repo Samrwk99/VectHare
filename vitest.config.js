@@ -8,6 +8,8 @@ const openaiStub = fileURLToPath(new URL('./tests/stubs/openai.js', import.meta.
 const secretsStub = fileURLToPath(new URL('./tests/stubs/secrets.js', import.meta.url));
 const utilsStub = fileURLToPath(new URL('./tests/stubs/utils.js', import.meta.url));
 const world_infoStub = fileURLToPath(new URL('./tests/stubs/world-info.js', import.meta.url));
+const tokenizersStub = fileURLToPath(new URL('./tests/stubs/tokenizers.js', import.meta.url));
+const sharedStub = fileURLToPath(new URL('./tests/stubs/shared.js', import.meta.url));
 
 export default defineConfig({
     resolve: {
@@ -23,6 +25,8 @@ export default defineConfig({
             { find: /^(?:\.\.\/){3,}secrets\.js$/, replacement: secretsStub },
             { find: /^(?:\.\.\/){3,}utils\.js$/, replacement: utilsStub },
             { find: /^(?:\.\.\/){3,}world-info\.js$/, replacement: world_infoStub },
+            { find: /^(?:\.\.\/){3,}tokenizers\.js$/, replacement: tokenizersStub },
+            { find: /^(?:\.\.\/){3}shared\.js$/, replacement: sharedStub },
         ],
     },
     test: {

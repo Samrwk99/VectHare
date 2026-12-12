@@ -476,7 +476,9 @@ function adaptiveChunk(text, options) {
 
     if (currentChunk) chunks.push(currentChunk.trim());
 
-    return chunks.length > 0 ? chunks : [text];
+    // Blank text makes no chunk (as the other text strategies): a blank chunk
+    // is refused by embedding providers, and the caller reports "no chunks".
+    return chunks.length > 0 ? chunks : (text.trim() ? [text] : []);
 }
 
 /**

@@ -165,15 +165,19 @@ describe('AsyncUtils', () => {
     });
 
     describe('parallel', () => {
-        it('should execute functions concurrently', async () => {
-            const fns = [
-                async () => 1,
-                async () => 2,
-                async () => 3
-            ];
+        it('should run functions at the same time and return results in input order, whichever finishes first', async () => {
+            const started = [];
+            // the first finishes last; recall and lorebook searches rely on this order
+            const fns = [60, 30, 0].map((ms, i) => async () => { started.push(i); await AsyncUtils.sleep(ms); return i; });
+            const begin = Date.now();
+            const results = await AsyncUtils.parallel(fns, 4);
+            expect(results).toEqual([0, 1, 2]);
+            expect(started).toEqual([0, 1, 2]);
+            expect(Date.now() - begin).toBeLessThan(60 + 30 + 40); // not one after another
+        });
 
-            const results = await AsyncUtils.parallel(fns);
-            expect(results).toEqual([1, 2, 3]);
+        it('should reject when one function fails (callers catch per item)', async () => {
+            await expect(AsyncUtils.parallel([async () => 1, async () => { throw new Error('x'); }], 2)).rejects.toThrow('x');
         });
 
         it('should respect concurrency limit', async () => {
