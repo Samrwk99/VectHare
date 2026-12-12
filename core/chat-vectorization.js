@@ -22,7 +22,7 @@ import { stripGeneratedKeywordSuffix } from '../utils/keyword-suffix.js';
 import { applyPromptRegexToMemories, loadMemoryRegexEngine } from './memory-regex.js';
 import { clampBatchSize } from './collection-defaults.js';
 import { LIVE_CHAT_STRATEGIES } from './content-types.js';
-import { estimateContextLine, messagesDisplacedBy, countTokens, armContextLine } from './context-line.js';
+import { estimateContextLine, messagesDisplacedBy, countTokens, armContextLine, disarmContextLine, normalGenerationInFlight, isTextCompletion, MAX_DEPTH } from './context-line.js';
 import {
     getSavedHashes,
     insertVectorItems,
@@ -3675,7 +3675,16 @@ async function queryAndMergeCollections(activeCollections, queryText, settings, 
     // freed places go to other memories. Stage 9 remains authoritative after
     // summary/group/link processing.
     const view = inContextView || buildInContextView(chat, settings, null);
-    chunksForVisualizer = chunksForVisualizer.filter(chunk => inContextReason(chunk, view) === null);
+    const beforeInContext = chunksForVisualizer.length;
+    chunksForVisualizer = chunksForVisualizer.filter(chunk => {
+        const reason = inContextReason(chunk, view);
+        if (reason === null) return true;
+        recordChunkFate(debugData, chunk.hash, 'in_context', 'dropped', reason, { collectionId: chunk.collectionId });
+        return false;
+    });
+    // VH-137: counted so Search Debug can tell "found, but already in context"
+    // apart from "the search found nothing".
+    debugData.skippedInContext = beforeInContext - chunksForVisualizer.length;
 
     chunksForVisualizer.sort((a, b) => b.score - a.score);
     // The overfetched candidates are deliberately kept here: the threshold,
@@ -4419,6 +4428,32 @@ async function placeInChatGroupsInsideContext(groups, settings, debugData, conte
     const inChat = groups.filter(group => Number(group.position) === extension_prompt_types.IN_CHAT);
     if (!inChat.length) return;
     const toTop = settings.memories_at_context_top === true;
+    const record = (placement, note) => {
+        debugData.contextPlacement = placement;
+        if (placement.moves.length) addTrace(debugData, 'injection', note, placement);
+    };
+    if (isTextCompletion()) {
+        // VH-138: Text Completion reserves room for depth injections before it
+        // adds chat messages, so a block is never cut; one deeper than the chat
+        // lands just above the oldest message that fits. SillyTavern places it
+        // exactly, whatever the context size, response length or message sizes.
+        if (!toTop) return;
+        const chatLength = (() => { try { return (getContext().chat || []).length; } catch { return 0; } })();
+        const depth = Math.min(MAX_DEPTH, Math.max(chatLength, 1) + 1);
+        // regex depth limits: the memories sit at about the oldest message in context
+        const regexDepth = contextLine?.known ? contextLine.inContext.length : depth;
+        const moves = [];
+        for (const group of inChat) {
+            const from = Number(group.depth);
+            if (from !== depth) moves.push({ from, to: depth, chunks: group.chunks.length });
+            group.depth = depth;
+            group.regexDepth = regexDepth;
+        }
+        record({ mode: 'top-text', inContext: contextLine?.known ? contextLine.inContext.length : 0,
+            limitReached: !!contextLine?.limitReached, memoryTokens: 0, deepestSafeDepth: depth, moves },
+        'Memories placed at the top of the context (SillyTavern places them above the oldest message that fits)');
+        return;
+    }
     if (!contextLine?.known) {
         // "Top of the context" overrides every depth; with no line to place
         // them by, memories go to a fixed depth of 10 (the user's choice).
@@ -4429,15 +4464,25 @@ async function placeInChatGroupsInsideContext(groups, settings, debugData, conte
             if (from !== TOP_FALLBACK_DEPTH) moves.push({ from, to: TOP_FALLBACK_DEPTH, chunks: group.chunks.length });
             group.depth = TOP_FALLBACK_DEPTH;
         }
-        debugData.contextPlacement = { mode: 'top-unknown', inContext: 0, limitReached: false, memoryTokens: 0, deepestSafeDepth: TOP_FALLBACK_DEPTH, moves };
-        if (moves.length) addTrace(debugData, 'injection', `Context line not known: memories placed at depth ${TOP_FALLBACK_DEPTH}`, debugData.contextPlacement);
+        record({ mode: 'top-unknown', inContext: 0, limitReached: false, memoryTokens: 0, deepestSafeDepth: TOP_FALLBACK_DEPTH, moves },
+            `Context line not known: memories placed at depth ${TOP_FALLBACK_DEPTH}`);
         return;
     }
-    if (!toTop && !contextLine.limitReached) return;
+    const measured = typeof contextLine.fitWith === 'function';
+    // Chat Completion drops a block that sits above the line, with the oldest messages.
+    if (!toTop && !contextLine.limitReached && !measured) return;
     const blockText = buildNestedInjectionText(groups.flatMap(group => group.chunks), settings);
-    const tokens = await countTokens(blockText);
-    const displaced = await messagesDisplacedBy(contextLine.inContext, tokens);
-    const deepest = Math.max(0, contextLine.inContext.length - displaced);
+    let tokens;
+    let deepest;
+    if (measured) {
+        // VH-138: from the measured budget (this context size, these messages)
+        tokens = Math.ceil(blockText.length * contextLine.memoryTokensPerChar);
+        deepest = contextLine.fitWith(tokens);
+    } else {
+        tokens = await countTokens(blockText);
+        const displaced = await messagesDisplacedBy(contextLine.inContext, tokens);
+        deepest = Math.max(0, contextLine.inContext.length - displaced);
+    }
     const moves = [];
     for (const group of inChat) {
         const from = Number(group.depth);
@@ -4447,18 +4492,15 @@ async function placeInChatGroupsInsideContext(groups, settings, debugData, conte
             group.depth = to;
         }
     }
-    debugData.contextPlacement = {
+    record({
         mode: toTop ? 'top' : 'cap',
-        inContext: contextLine.inContext.length,
+        inContext: measured ? deepest : contextLine.inContext.length,
         limitReached: contextLine.limitReached,
         memoryTokens: tokens,
         deepestSafeDepth: deepest,
+        measured,
         moves,
-    };
-    if (moves.length) {
-        addTrace(debugData, 'injection', toTop ? 'Memories placed at the top of the context'
-            : 'Injection depth capped to stay inside the context', debugData.contextPlacement);
-    }
+    }, toTop ? 'Memories placed at the top of the context' : 'Injection depth capped to stay inside the context');
 }
 
 /**
@@ -4532,7 +4574,8 @@ async function injectChunksIntoPrompt(chunksToInject, settings, debugData, conte
     if (settings.apply_prompt_regex_to_memories !== false) {
         const openChatCollectionId = (() => { try { return getChatCollectionId(); } catch { return null; } })();
         for (const group of positionGroups.values()) {
-            group.chunks = applyPromptRegexToMemories(group.chunks, group,
+            const where = group.regexDepth === undefined ? group : { position: group.position, depth: group.regexDepth };
+            group.chunks = applyPromptRegexToMemories(group.chunks, where,
                 chunk => getRagInjectionChunkText(chunk, settings),
                 {
                     openChatCollectionId,
@@ -4700,8 +4743,33 @@ export async function rearrangeChat(chat, settings, type, contextSize = null) {
     return undefined;
 }
 
+/** Removes VectHare's memories from SillyTavern's prompt (main tag and per-position tags). */
+function clearVecthareInjections(settings) {
+    setExtensionPrompt(EXTENSION_PROMPT_TAG, '', settings.position, settings.depth, false);
+    // position-specific tags (max 10 should be more than enough)
+    for (let i = 0; i < 10; i++) {
+        const posTag = `${EXTENSION_PROMPT_TAG}_pos${i}`;
+        if (extension_prompts[posTag]) {
+            setExtensionPrompt(posTag, '', 0, 0, false);
+        }
+    }
+}
+
 async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, contextSize = null) {
-    armContextLine(type || 'normal');
+    if (type === 'quiet') {
+        // Background (quiet) generations - Summarize and the like - recall no
+        // memories, and the previous reply's are cleared so they are not sent
+        // with them (VH-141). Their prompt (own instruction, own response
+        // length) is not recorded or measured (VH-139). A normal reply whose
+        // prompt is still being built keeps its memories.
+        if (!normalGenerationInFlight()) {
+            disarmContextLine();
+            clearVecthareInjections(settings);
+        }
+        console.debug('VectHare: Skipping quiet prompt');
+        return;
+    }
+    armContextLine(type || 'normal', contextSize);
     vhLog(`🐰 VectHare: rearrangeChat called (type: ${type}, chat length: ${chat?.length || 0})`);
     // VH-109: pick up other tabs' changes first (one small request). A tab
     // whose copy of the store is out of date looked for a collection another
@@ -4713,11 +4781,6 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
 
     try {
         // === EARLY EXITS ===
-        if (type === 'quiet') {
-            console.debug('VectHare: Skipping quiet prompt');
-            return;
-        }
-
         // C11: remember which chat this retrieval is for. Retrieval awaits the
         // network several times; if the user switched chats meanwhile, the result
         // belongs to the old chat and must not be injected into the new one.
@@ -4729,14 +4792,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
             : (getCurrentChatId() === startChatId && chatSwitchGeneration === startGeneration));
 
         // Clear extension prompts (main + any position-specific tags from previous run)
-        setExtensionPrompt(EXTENSION_PROMPT_TAG, '', settings.position, settings.depth, false);
-        // Clear position-specific tags (max 10 should be more than enough)
-        for (let i = 0; i < 10; i++) {
-            const posTag = `${EXTENSION_PROMPT_TAG}_pos${i}`;
-            if (extension_prompts[posTag]) {
-                setExtensionPrompt(posTag, '', 0, 0, false);
-            }
-        }
+        clearVecthareInjections(settings);
 
         if (!getCurrentChatId() || !Array.isArray(chat)) {
             console.debug('VectHare: No chat selected');
@@ -4851,7 +4907,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
             line: contextLine.line,
             inContext: contextLine.inContext.length,
             skipInContext: settings.skip_in_context_memories !== false,
-            usedFor: { line: contextLine.source === 'estimate' ? 'estimated context' : 'context line',
+            usedFor: { line: { estimate: 'estimated context', measured: 'measured context' }[contextLine.source] ?? 'context line',
                 depth: 'dedup depth', none: 'nothing' }[inContextView.mode],
         };
 
@@ -4875,6 +4931,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
             }
             return true;
         });
+        debugData.disabledDropped = beforeDisabledFilter - chunks.length; // VH-137
         if (chunks.length !== beforeDisabledFilter) {
             vhLog(`VectHare: Disabled filter: ${beforeDisabledFilter} → ${chunks.length} chunks (${beforeDisabledFilter - chunks.length} disabled chunks removed)`);
             addTrace(debugData, 'disabled_filter', 'Disabled chunks removed', {

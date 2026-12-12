@@ -23,6 +23,7 @@ import { vhLog } from '../utils/log.js';
  * ============================================================================
  */
 
+import { llamaCppMaxTokens } from '../backends/provider-params.js';
 import { addInsertionProvenance } from './vector-provenance.js';
 import { getRequestHeaders } from '../../../../../script.js';
 import { vecthareState, assertStoreAuthoritative, refreshStoreIfStale } from './vecthare-store.js';
@@ -390,6 +391,7 @@ export function getVectorsRequestBody(args = {}, settings) {
         case 'llamacpp':
             body.apiUrl = settings.use_alt_endpoint ? settings.alt_endpoint_url : textgenerationwebui_settings.server_urls[textgen_types.LLAMACPP];
             vhLog(`VectHare DEBUG llamacpp (core-vector-api): use_alt_endpoint=${settings.use_alt_endpoint}, alt_endpoint_url="${settings.alt_endpoint_url}", ST_url="${textgenerationwebui_settings.server_urls[textgen_types.LLAMACPP]}", final apiUrl="${body.apiUrl}"`);
+            body.maxTokensPerText = llamaCppMaxTokens(settings);
             break;
         case 'vllm':
             body.apiUrl = settings.use_alt_endpoint ? settings.alt_endpoint_url : textgenerationwebui_settings.server_urls[textgen_types.VLLM];

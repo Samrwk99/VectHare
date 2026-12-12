@@ -2,7 +2,7 @@
 
 > *It's like having a perfect memory for your roleplay conversations.* VectHare brings intelligent context retrieval to SillyTavern with temporal decay, conditional activation, and multiple vector backends.
 
-![Version](https://img.shields.io/badge/version-4.0.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
+![Version](https://img.shields.io/badge/version-4.0.1-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
 
 ---
 
@@ -205,6 +205,7 @@ That's it! VectHare will be downloaded and enabled automatically.
 1. Open **VectHare Settings** (🐰 icon in the extensions panel)
 2. Select your embedding provider (Transformers, OpenAI, Ollama, BananaBread, etc.)
 3. Configure API keys if using cloud providers
+4. **llama.cpp:** set **Max tokens per text** to your server's batch size (`-ub`, 4096 by default here). A memory or search text longer than that is embedded in parts and combined (length-weighted average); the memory itself stays one piece. This needs the Similharity plugin.
 
 ### Step 3: Install the Similharity Plugin
 
@@ -250,11 +251,13 @@ This fork ships with `auto_update: false` in its manifest, so SillyTavern will n
 | **Score Threshold** | Memories scoring below this are not recalled (0.0-1.0) |
 | **Query Depth** | How many recent messages are used to search for memories |
 | **Top K** | Most memories recalled per message, across all collections |
-| **Skip Memories Already in Context** | Don't recall this chat's messages that are still in the prompt (below SillyTavern's orange dashed line). Other collections are not affected. The panel shows where the line is (on by default) |
+| **Skip Memories Already in Context** | Don't recall this chat's messages that are still in the prompt. Other collections are not affected. The panel shows where the line is (on by default) |
 | **Dedup Depth** | Skip memories that repeat one of the last N messages. Only used with the option above off |
 | **Injection Depth** | For In-Chat @ Depth: how many messages from the end. If that is above the orange context line, memories are moved just below it so they aren't cut |
 | **Place Memories at the Top of the Context** | Insert in-chat memories just below the orange context line. Overrides injection depth, including per-collection and per-chunk depths (off by default) |
 | **Apply "Alter Outgoing Prompt" Regex to Memories** | Runs your prompt regex scripts on recalled chat and lorebook memories (on by default) |
+
+**How VectHare knows what is in the context:** after each reply it measures the prompt SillyTavern sent (everything except the chat and the memories: system prompt, character, World Info...). The next message uses your current context size and response length with that measurement, so changing either mid-chat takes effect at once. A small safety margin keeps memories slightly below the true top, so a little extra World Info can't push them out. Before the first reply in a chat VectHare estimates (60% of the context). In Text Completion, "top of the context" is exact: SillyTavern reserves room for the memories and places them just above the oldest message that fits. Background generations (Summarize and the like) are not measured, and are sent without memories.
 
 ### 🆕 New Collection Defaults
 Starting settings when you vectorize something new; you can change them each time, and existing collections keep their own.

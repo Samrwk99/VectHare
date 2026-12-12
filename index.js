@@ -95,6 +95,8 @@ const defaultSettings = {
     cohere_model: 'embed-english-v3.0',
     ollama_model: 'mxbai-embed-large',
     ollama_keep: false,
+    // VH-142: llama.cpp's physical batch size (tokens); longer texts are embedded in parts
+    llamacpp_max_tokens: 4096,
     vllm_model: '',
     webllm_model: '',
     google_model: 'text-embedding-005',
@@ -1053,8 +1055,9 @@ jQuery(async () => {
         eventSource.on(event_types.GENERATION_STARTED, (type, _params, dryRun) => noteGenerationType(type, dryRun));
     }
     if (event_types.GENERATE_AFTER_DATA) {
-        eventSource.on(event_types.GENERATE_AFTER_DATA, (_data, dryRun) => {
-            recordContextLine(dryRun);
+        eventSource.on(event_types.GENERATE_AFTER_DATA, (data, dryRun) => {
+            // the prompt is measured in the background: SillyTavern awaits this handler
+            recordContextLine(dryRun, data);
             refreshContextReadout();
         });
     }
