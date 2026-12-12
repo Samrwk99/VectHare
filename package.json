@@ -1,6 +1,6 @@
 {
   "name": "similharity",
-  "version": "4.0.1",
+  "version": "4.0.2",
   "description": "Server plugin for VectHare - Standard (Vectra), LanceDB, Qdrant and Milvus vector storage with full metadata",
   "main": "index.js",
   "type": "module",
