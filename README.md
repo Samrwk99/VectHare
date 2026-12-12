@@ -2,7 +2,7 @@
 
 > *It's like having a perfect memory for your roleplay conversations.* VectHare brings intelligent context retrieval to SillyTavern with temporal decay, conditional activation, and multiple vector backends.
 
-![Version](https://img.shields.io/badge/version-4.0.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
+![Version](https://img.shields.io/badge/version-4.0.1-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
 
 ---
 
@@ -251,7 +251,7 @@ This fork ships with `auto_update: false` in its manifest, so SillyTavern will n
 | **Score Threshold** | Memories scoring below this are not recalled (0.0-1.0) |
 | **Query Depth** | How many recent messages are used to search for memories |
 | **Top K** | Most memories recalled per message, across all collections |
-| **Skip Memories Already in Context** | Don't recall this chat's messages that are still in the prompt (below SillyTavern's orange dashed line). Other collections are not affected. The panel shows where the line is (on by default) |
+| **Skip Memories Already in Context** | Don't recall this chat's messages that are still in the prompt. Other collections are not affected. The panel shows where the line is (on by default) |
 | **Dedup Depth** | Skip memories that repeat one of the last N messages. Only used with the option above off |
 | **Injection Depth** | For In-Chat @ Depth: how many messages from the end. If that is above the orange context line, memories are moved just below it so they aren't cut |
 | **Place Memories at the Top of the Context** | Insert in-chat memories just below the orange context line. Overrides injection depth, including per-collection and per-chunk depths (off by default) |

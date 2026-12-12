@@ -459,7 +459,7 @@ export function renderSettings(containerId, settings, callbacks) {
                                     <small>Max tokens per text:</small>
                                 </label>
                                 <input type="number" id="vecthare_llamacpp_max_tokens" class="vecthare-input" min="16" step="1" placeholder="4096" style="width: 110px;" />
-                                <small class="vecthare_hint">Your llama.cpp server's batch size (-ub). Longer texts are embedded in parts and combined; the memory itself is unchanged. Needs the Similharity plugin.</small>
+                                <small class="vecthare_hint">Your llama.cpp server's batch size (-ub). Longer texts are embedded in parts and combined.</small>
                             </div>
 
                             <!-- OpenAI Model -->
@@ -699,7 +699,7 @@ export function renderSettings(containerId, settings, callbacks) {
                                 <input id="vecthare_skip_in_context_memories" type="checkbox" class="checkbox" />
                                 <span>Skip memories already in context</span>
                             </label>
-                            <small class="vecthare_hint">Don't recall this chat's messages that are still in the prompt (below SillyTavern's orange dashed line). Other collections are not affected.</small>
+                            <small class="vecthare_hint">Don't recall this chat's messages that are still in the prompt. Other collections are not affected.</small>
                             <small class="vecthare_hint" id="vecthare_context_readout" style="display: block; margin-top: 4px;"></small>
 
                             <div id="vecthare_dedup_depth_section">
