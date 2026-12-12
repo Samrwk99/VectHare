@@ -710,8 +710,6 @@ export async function init(router) {
                     },
 
                     insert: async (collectionId, items, source, model, directories, req) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-
                         // Generate embeddings if not provided
                         let itemsWithVectors = [...items];
                         const itemsNeedingVectors = itemsWithVectors.filter(i => !i.vector);
@@ -729,30 +727,38 @@ export async function init(router) {
                             });
                         }
 
-                        // VH-098: inserting a hash that is already stored replaces it
-                        // (vectra's upsertItem without an id always appended, so every
-                        // retried insert added another copy of the same chunk).
-                        const incoming = new Set(itemsWithVectors.map(item => String(item.hash)));
-                        const replaced = (await store.listItems())
-                            .filter(existing => incoming.has(String(existing.metadata?.hash)))
-                            .map(existing => existing.id);
-                        await store.beginUpdate();
-                        for (const id of replaced) await store.deleteItem(id);
-                        for (const item of itemsWithVectors) {
-                            await store.upsertItem({
-                                vector: item.vector,
-                                metadata: {
-                                    hash: item.hash,
-                                    text: item.text,
-                                    index: item.index,
-                                    ...item.metadata
-                                }
-                            });
-                        }
-                        await store.endUpdate();
+                        // Read, change and write the index after the plugin's other
+                        // writes to it; the written index then serves searches.
+                        const folder = await vectraFolder(directories, collectionId, source, model);
+                        await withVectraFolderLock(folder, async () => {
+                            const store = await getIndex(directories, collectionId, source, model);
+                            // VH-098: inserting a hash that is already stored replaces it
+                            // (vectra's upsertItem without an id always appended, so every
+                            // retried insert added another copy of the same chunk).
+                            const incoming = new Set(itemsWithVectors.map(item => String(item.hash)));
+                            const replaced = (await store.listItems())
+                                .filter(existing => incoming.has(String(existing.metadata?.hash)))
+                                .map(existing => existing.id);
+                            await store.beginUpdate();
+                            for (const id of replaced) await store.deleteItem(id);
+                            for (const item of itemsWithVectors) {
+                                await store.upsertItem({
+                                    vector: item.vector,
+                                    metadata: {
+                                        hash: item.hash,
+                                        text: item.text,
+                                        index: item.index,
+                                        ...item.metadata
+                                    }
+                                });
+                            }
+                            await store.endUpdate();
+                            rememberVectraIndex(folder, store, await vectraIndexStat(folder));
+                        });
                     },
 
-                    updateText: async (collectionId, hash, newText, source, model, directories, req) => {
+                    updateText: async (collectionId, hash, newText, source, model, directories, req) => withVectraFolderLock(
+                        await vectraFolder(directories, collectionId, source, model), async () => {
                         const store = await getIndex(directories, collectionId, source, model);
                         const items = await store.listItems();
                         const item = items.find(i => i.metadata.hash == hash);
@@ -777,9 +783,10 @@ export async function init(router) {
                         await store.deleteItem(item.id);
 
                         return { oldHash: hash, newHash, text: newText };
-                    },
+                    }),
 
-                    updateMetadata: async (collectionId, hash, metadata, source, model, directories) => {
+                    updateMetadata: async (collectionId, hash, metadata, source, model, directories) => withVectraFolderLock(
+                        await vectraFolder(directories, collectionId, source, model), async () => {
                         const store = await getIndex(directories, collectionId, source, model);
                         const items = await store.listItems();
                         const item = items.find(i => i.metadata.hash == hash);
@@ -801,9 +808,10 @@ export async function init(router) {
                         await store.deleteItem(item.id);
 
                         return { hash, metadata };
-                    },
+                    }),
 
-                    delete: async (collectionId, hashes, source, model, directories) => {
+                    delete: async (collectionId, hashes, source, model, directories) => withVectraFolderLock(
+                        await vectraFolder(directories, collectionId, source, model), async () => {
                         const store = await getIndex(directories, collectionId, source, model);
                         const items = await store.listItems();
 
@@ -816,10 +824,10 @@ export async function init(router) {
                             }
                         }
                         return deleted;
-                    },
+                    }),
 
                     query: async (collectionId, queryVector, topK, threshold, source, model, directories, options = {}) => {
-                        const store = await getIndex(directories, collectionId, source, model);
+                        const store = await getIndexForSearch(directories, collectionId, source, model);
                         const results = await store.queryItems(queryVector, topK);
                         return results
                             .filter(r => r.score >= threshold)
@@ -4164,11 +4172,15 @@ async function vectraScopedModel(directories, collectionId, source, model) {
     return scope;
 }
 
-async function getIndex(directories, collectionId, source, model) {
+async function vectraFolder(directories, collectionId, source, model) {
     const scope = await vectraScopedModel(directories, collectionId, source, model);
-    const pathToFile = scope
+    return scope
         ? path.join(directories.vectors, sanitize(source), sanitize(collectionId), sanitize(scope))
         : path.join(directories.vectors, sanitize(source), sanitize(collectionId));
+}
+
+async function getIndex(directories, collectionId, source, model) {
+    const pathToFile = await vectraFolder(directories, collectionId, source, model);
 
     const store = new vectra.LocalIndex(pathToFile);
 
@@ -4177,6 +4189,96 @@ async function getIndex(directories, collectionId, source, model) {
     }
 
     return store;
+}
+
+// Standard (Vectra) collections kept loaded for searching. Loading a
+// collection reads and parses its whole index.json, which costs far more than
+// the search itself, and a recall searches every collection each message.
+// An entry is used only while index.json still has the modification time and
+// size it had when the entry was made, so any change on disk (SillyTavern's
+// own writes, another device, a deletion) makes the next search load it again.
+// Inserts made through this plugin put their freshly written index in place,
+// so a chat's collection is not reloaded after each sync. The entries are
+// capped by the total size of their index files (the least recently used go
+// first), and one not searched for 30 minutes is let go, to spare memory on
+// small devices.
+const VECTRA_SEARCH_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+const VECTRA_SEARCH_CACHE_IDLE_MS = 30 * 60 * 1000;
+const vectraSearchCache = new Map(); // folder -> { store, mtimeMs, size, usedAt }
+const vectraFolderLocks = new Map();
+
+async function vectraIndexStat(folder) {
+    try {
+        const stat = await fs.stat(path.join(folder, 'index.json'));
+        return { mtimeMs: stat.mtimeMs, size: stat.size };
+    } catch {
+        return null;
+    }
+}
+
+function forgetIdleVectraIndexes() {
+    const now = Date.now();
+    for (const [key, entry] of vectraSearchCache) {
+        if (now - entry.usedAt > VECTRA_SEARCH_CACHE_IDLE_MS) vectraSearchCache.delete(key);
+    }
+}
+
+function rememberVectraIndex(folder, store, stat) {
+    vectraSearchCache.delete(folder);
+    forgetIdleVectraIndexes();
+    if (!stat || stat.size > VECTRA_SEARCH_CACHE_MAX_BYTES) return;
+    vectraSearchCache.set(folder, { store, mtimeMs: stat.mtimeMs, size: stat.size, usedAt: Date.now() });
+    let total = 0;
+    for (const entry of vectraSearchCache.values()) total += entry.size;
+    for (const [key, entry] of vectraSearchCache) {
+        if (total <= VECTRA_SEARCH_CACHE_MAX_BYTES) break;
+        vectraSearchCache.delete(key);
+        total -= entry.size;
+    }
+}
+
+/** A loaded index for searching (read-only use): kept while its file is unchanged. */
+async function getIndexForSearch(directories, collectionId, source, model) {
+    const folder = await vectraFolder(directories, collectionId, source, model);
+    const stat = await vectraIndexStat(folder);
+    forgetIdleVectraIndexes();
+    const hit = vectraSearchCache.get(folder);
+    if (hit && stat && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
+        hit.usedAt = Date.now();
+        vectraSearchCache.delete(folder); // most recently used goes last
+        vectraSearchCache.set(folder, hit);
+        return hit.store;
+    }
+    vectraSearchCache.delete(folder);
+    const store = new vectra.LocalIndex(folder);
+    if (!stat) {
+        if (!await store.isIndexCreated()) await store.createIndex();
+        return store;
+    }
+    // The file's time and size were read before loading: if it changes while
+    // loading, the entry is older than the file and the next search reloads.
+    await store.loadIndexData();
+    rememberVectraIndex(folder, store, stat);
+    return store;
+}
+
+/**
+ * Runs a write to one Standard collection after the plugin's other writes to
+ * it, so a written index put in the search cache is the one on disk.
+ */
+async function withVectraFolderLock(folder, fn) {
+    const previous = vectraFolderLocks.get(folder) || Promise.resolve();
+    let release;
+    const current = new Promise(resolve => { release = resolve; });
+    const chained = previous.then(() => current);
+    vectraFolderLocks.set(folder, chained);
+    await previous;
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (vectraFolderLocks.get(folder) === chained) vectraFolderLocks.delete(folder);
+    }
 }
 
 /**

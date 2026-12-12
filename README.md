@@ -2,7 +2,7 @@
 
 > *The engine room behind VectHare.* Similharity is the SillyTavern server plugin that stores, searches and safely manages VectHare's vector collections across Standard (Vectra), LanceDB, Qdrant and Milvus.
 
-![Version](https://img.shields.io/badge/version-4.0.1-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
+![Version](https://img.shields.io/badge/version-4.0.3-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
 
 ---
 
@@ -90,7 +90,7 @@ enableServerPlugins: true
 
 The server console should show:
 ```
-[similharity] Initializing v4.0.1...
+[similharity] Initializing v4.0.3...
 ```
 
 ### Step 4: Check It in VectHare
