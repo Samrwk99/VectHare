@@ -23,7 +23,7 @@ import { vhLog } from '../utils/log.js';
  * ============================================================================
  */
 
-import { llamaCppMaxTokens } from '../backends/provider-params.js';
+import { llamaCppMaxTokens, getProviderSpecificParams } from '../backends/provider-params.js';
 import { addInsertionProvenance } from './vector-provenance.js';
 import { getRequestHeaders } from '../../../../../script.js';
 import { vecthareState, assertStoreAuthoritative, refreshStoreIfStale } from './vecthare-store.js';
@@ -170,6 +170,160 @@ async function embedQueryForSettings(searchText, settings) {
     } catch (error) {
         console.warn('VectHare: Shared query embedding unavailable; using per-collection fallback:', error.message);
         return null;
+    }
+}
+
+// Sources whose embeddings are made in the browser.
+const CLIENT_SIDE_EMBEDDING_SOURCES = ['webllm', 'koboldcpp', 'bananabread'];
+
+/**
+ * The embedding configuration a query vector belongs to: backend, provider,
+ * model, endpoint and every provider field sent with the query. Two settings
+ * with the same key embed a text identically.
+ * @param {object} settings Resolved settings
+ * @returns {string} Key
+ */
+function queryVectorKey(settings) {
+    let provider = '';
+    try { provider = JSON.stringify(getProviderSpecificParams(settings, true)); } catch { provider = ''; }
+    const modelField = getModelField(settings.source);
+    return [settings.vector_backend || 'standard', settings.source,
+        modelField ? settings[modelField] || '' : '',
+        settings.use_alt_endpoint ? settings.alt_endpoint_url || '' : '', provider].join('|');
+}
+
+// Swipes and regenerates search with the same text as the reply before, so
+// the last few query vectors are kept (same configuration + same text = same
+// vector). Entries expire, and the store is emptied when settings or the chat
+// change, so a model swapped behind the same name is picked up soon.
+const QUERY_VECTOR_MEMORY_MAX = 8;
+const QUERY_VECTOR_MEMORY_TTL_MS = 10 * 60 * 1000;
+const queryVectorMemory = new Map();
+
+function rememberedQueryVector(key) {
+    const entry = queryVectorMemory.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.at > QUERY_VECTOR_MEMORY_TTL_MS) {
+        queryVectorMemory.delete(key);
+        return null;
+    }
+    queryVectorMemory.delete(key); // most recently used goes last
+    queryVectorMemory.set(key, entry);
+    return entry.vector;
+}
+
+function rememberQueryVector(key, vector) {
+    queryVectorMemory.delete(key);
+    queryVectorMemory.set(key, { vector, at: Date.now() });
+    while (queryVectorMemory.size > QUERY_VECTOR_MEMORY_MAX) {
+        queryVectorMemory.delete(queryVectorMemory.keys().next().value);
+    }
+}
+
+/** Forgets every remembered query vector (settings or chat changed). */
+export function forgetQueryVectors() {
+    queryVectorMemory.clear();
+}
+
+/**
+ * A per-recall query-vector cache. `timings` lists how each embedding was
+ * obtained ({ ms, how: 'embedded' | 'remembered' | 'failed' }) for Search Debug.
+ * @returns {Map<string, number[]|null>} Cache
+ */
+export function createQueryVectorCache() {
+    const cache = new Map();
+    cache.timings = [];
+    return cache;
+}
+
+/**
+ * The query vector for these settings, embedded at most once per recall and
+ * reused from recent recalls when the text and configuration are the same.
+ * Null means "let the backend embed it itself" (as before).
+ * @param {string} searchText Query text
+ * @param {object} settings Resolved settings
+ * @param {object} backend Backend instance
+ * @param {Map|null} queryVectorCache Per-recall cache (null: no sharing)
+ * @param {string|null} vectorCacheKey queryVectorKey(settings) when a cache is given
+ * @returns {Promise<number[]|null>} Vector or null
+ */
+async function obtainQueryVector(searchText, settings, backend, queryVectorCache, vectorCacheKey) {
+    if (vectorCacheKey && queryVectorCache.has(vectorCacheKey)) return queryVectorCache.get(vectorCacheKey);
+    const clientSide = CLIENT_SIDE_EMBEDDING_SOURCES.includes(settings.source);
+    const shareable = clientSide || PREEMBED_QUERY_BACKENDS.includes(settings.vector_backend) ||
+        (typeof backend?.embedQuery === 'function' && backend.pluginAvailable === true);
+    // Without a per-recall cache only browser-made embeddings are made here (as before).
+    if (!vectorCacheKey && !clientSide) return null;
+    if (!shareable) return null;
+    const timings = Array.isArray(queryVectorCache?.timings) ? queryVectorCache.timings : null;
+    const memoryKey = vectorCacheKey ? `${vectorCacheKey}\u0000${searchText}` : null;
+    const remembered = memoryKey ? rememberedQueryVector(memoryKey) : null;
+    if (remembered) {
+        queryVectorCache.set(vectorCacheKey, remembered);
+        timings?.push({ ms: 0, how: 'remembered' });
+        return remembered;
+    }
+    const started = Date.now();
+    let queryVector = null;
+    if (clientSide) {
+        try {
+            const additionalArgs = await getAdditionalArgs([searchText], settings);
+            // additionalArgs.embeddings is a Record<string, number[]> where keys are original text
+            if (additionalArgs.embeddings && additionalArgs.embeddings[searchText]) {
+                queryVector = additionalArgs.embeddings[searchText];
+            } else {
+                // VEC-35: Fallback to server-side embedding instead of failing completely
+                console.warn(`[VectHare] Client-side embedding generation returned empty result for ${settings.source}, falling back to server-side embedding`);
+            }
+        } catch (clientEmbedError) {
+            // VEC-35: Fallback to server-side embedding when client-side fails
+            console.warn(`[VectHare] Client-side embedding failed for ${settings.source}: ${clientEmbedError.message}. Falling back to server-side embedding.`);
+        }
+    } else if (PREEMBED_QUERY_BACKENDS.includes(settings.vector_backend)) {
+        // #52: embed once for this configuration; later collections reuse it.
+        queryVector = await embedQueryForSettings(searchText, settings);
+    } else {
+        // Standard with the plugin: embedded exactly as its own search would.
+        queryVector = await backend.embedQuery(searchText, settings);
+    }
+    const ok = Array.isArray(queryVector) && queryVector.length > 0;
+    timings?.push({ ms: Date.now() - started, how: ok ? 'embedded' : 'failed' });
+    if (!vectorCacheKey) return ok ? queryVector : null;
+    if (ok) {
+        queryVectorCache.set(vectorCacheKey, queryVector);
+        rememberQueryVector(memoryKey, queryVector);
+        return queryVector;
+    }
+    // A failed server-side attempt is recorded: the other collections then
+    // embed through their own search (the fallback) instead of retrying it.
+    // A browser-made one is retried per collection, as before.
+    if (!clientSide) queryVectorCache.set(vectorCacheKey, null);
+    return null;
+}
+
+/**
+ * Embeds the query once per embedding configuration among these collections
+ * before they are searched, so all of them can then be searched at once.
+ * Collections that are skipped are skipped again (and reported) by their search.
+ * @param {string[]} collectionIds Collections about to be searched
+ * @param {string} searchText Query text
+ * @param {object} settings VectHare settings
+ * @param {Map} queryVectorCache Per-recall cache
+ */
+export async function prepareQueryVectors(collectionIds, searchText, settings, queryVectorCache) {
+    const seen = new Set();
+    for (const collectionId of collectionIds) {
+        try {
+            const resolved = await getQueryCollectionSettings(collectionId, settings);
+            if (!resolved) continue;
+            const key = queryVectorKey(resolved);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const backend = await getBackend(resolved);
+            await obtainQueryVector(searchText, resolved, backend, queryVectorCache, key);
+        } catch (error) {
+            console.debug(`VectHare: query embedding ahead of the search skipped for ${collectionId}: ${error?.message || error}`);
+        }
     }
 }
 
@@ -1371,46 +1525,13 @@ export async function queryCollection(collectionId, searchText, topK, settings, 
     // #52: collections sharing one embedding configuration share one query
     // vector. Keyed by the resolved provider/model/endpoint, so a collection
     // saved with different embedding settings never reuses a foreign vector.
-    const vectorCacheKey = queryVectorCache ? [settings.source,
-        getModelField(settings.source) ? settings[getModelField(settings.source)] || '' : '',
-        settings.use_alt_endpoint ? settings.alt_endpoint_url || '' : ''].join('|') : null;
+    const vectorCacheKey = queryVectorCache ? queryVectorKey(settings) : null;
     const queryChunking = { pipeline: 'rag', strategy: 'query' };
     const capturedConfig = createInitialVectorizationConfig(settings, queryChunking);
     assertCollectionOperationSettingsStable(capturedConfig, settings, queryChunking);
     const backend = await getBackend(settings);
 
-    // Sources that require client-side embedding generation
-    const clientSideEmbeddingSources = ['webllm', 'koboldcpp', 'bananabread'];
-    let queryVector = null;
-
-    // If source requires client-side embeddings, generate query vector
-    if (vectorCacheKey && queryVectorCache.has(vectorCacheKey)) {
-        queryVector = queryVectorCache.get(vectorCacheKey);
-    } else if (clientSideEmbeddingSources.includes(settings.source)) {
-        const queryItem = [searchText];
-        try {
-            const additionalArgs = await getAdditionalArgs(queryItem, settings);
-            // additionalArgs.embeddings is a Record<string, number[]> where keys are original text
-            if (additionalArgs.embeddings && additionalArgs.embeddings[searchText]) {
-                queryVector = additionalArgs.embeddings[searchText];
-            } else {
-                // VEC-35: Fallback to server-side embedding instead of failing completely
-                console.warn(`[VectHare] Client-side embedding generation returned empty result for ${settings.source}, falling back to server-side embedding`);
-            }
-        } catch (clientEmbedError) {
-            // VEC-35: Fallback to server-side embedding when client-side fails
-            console.warn(`[VectHare] Client-side embedding failed for ${settings.source}: ${clientEmbedError.message}. Falling back to server-side embedding.`);
-        }
-        if (vectorCacheKey && Array.isArray(queryVector) && queryVector.length) {
-            queryVectorCache.set(vectorCacheKey, queryVector);
-        }
-    } else if (vectorCacheKey && PREEMBED_QUERY_BACKENDS.includes(settings.vector_backend)) {
-        // #52: embed once for this configuration; later collections reuse it.
-        queryVector = await embedQueryForSettings(searchText, settings);
-        if (Array.isArray(queryVector) && queryVector.length) {
-            queryVectorCache.set(vectorCacheKey, queryVector);
-        }
-    }
+    const queryVector = await obtainQueryVector(searchText, settings, backend, queryVectorCache, vectorCacheKey);
 
     // Check if hybrid search is enabled
     if (settings.hybrid_search_enabled) {

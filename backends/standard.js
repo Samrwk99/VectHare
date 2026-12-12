@@ -325,6 +325,39 @@ export class StandardBackend extends VectorBackend {
         }
     }
 
+    /**
+     * Embeds a search query the way the plugin's own search would (same
+     * source, model and provider fields, as a query), so one recall can embed
+     * it once and pass the vector to every collection. Null when the plugin
+     * cannot (each search then embeds as before).
+     * @param {string} searchText Query text
+     * @param {object} settings Resolved settings
+     * @returns {Promise<number[]|null>} The vector, or null
+     */
+    async embedQuery(searchText, settings) {
+        if (!this.pluginAvailable) return null;
+        try {
+            const response = await fetch('/api/plugins/similharity/get-embedding', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({
+                    text: searchText,
+                    isQuery: true,
+                    source: settings.source || 'transformers',
+                    model: getModelFromSettings(settings),
+                    ...getProviderSpecificParams(settings, true),
+                }),
+            });
+            if (!response.ok) return null;
+            const data = await response.json();
+            const vector = data?.embedding;
+            return Array.isArray(vector) && vector.length && vector.every(Number.isFinite) ? vector : null;
+        } catch (error) {
+            console.debug(`VectHare: query embedding through the plugin failed: ${error?.message || error}`);
+            return null;
+        }
+    }
+
     async queryCollection(collectionId, searchText, topK, settings, queryVector = null) {
         const viaPlugin = await this._pluginQuery(collectionId, searchText, topK, settings, queryVector);
         if (viaPlugin) return viaPlugin;

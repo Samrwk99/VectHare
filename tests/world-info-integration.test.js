@@ -25,6 +25,9 @@ vi.mock('../../../../../script.js', () => ({
 
 vi.mock('../core/core-vector-api.js', () => ({
     queryCollection: vi.fn(),
+    // the query is embedded once before the lorebooks are searched (VH-145)
+    createQueryVectorCache: vi.fn(() => Object.assign(new Map(), { timings: [] })),
+    prepareQueryVectors: vi.fn(async () => {}),
 }));
 
 vi.mock('../core/collection-metadata.js', () => ({
@@ -341,7 +344,7 @@ describe('getSemanticWorldInfoEntries', () => {
             { lorebooksOnly: true }
         );
         expect(queryCollection).toHaveBeenCalledTimes(1);
-        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_selected', 'query', 3, settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_selected', 'query', 3, settings, expect.any(Map));
     });
 
     it('should suppress other lorebooks when an exclusive lorebook passes activation', async () => {
@@ -364,7 +367,7 @@ describe('getSemanticWorldInfoEntries', () => {
         await getSemanticWorldInfoEntries(['query'], [], settings);
 
         expect(queryCollection).toHaveBeenCalledTimes(1);
-        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_exclusive', 'query', 3, settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_exclusive', 'query', 3, settings, expect.any(Map));
     });
 
     it('should handle query errors gracefully', async () => {
@@ -400,7 +403,8 @@ describe('getSemanticWorldInfoEntries', () => {
             expect.any(String),
             'msg3\nmsg4\nmsg5',
             expect.any(Number),
-            settings
+            settings,
+            expect.any(Map)
         );
     });
 
@@ -422,7 +426,8 @@ describe('getSemanticWorldInfoEntries', () => {
             expect.any(String),
             'msg4\nmsg5',
             expect.any(Number),
-            settings
+            settings,
+            expect.any(Map)
         );
     });
 
@@ -787,7 +792,8 @@ describe('applySemanticEntriesToPrompt', () => {
             expect.any(String),
             'User message',
             expect.any(Number),
-            settings
+            settings,
+            expect.any(Map)
         );
     });
 
