@@ -58,7 +58,12 @@ export async function chunkText(text, options = {}) {
 
     // Select strategy
     const strategyFn = STRATEGIES[strategy] || STRATEGIES.adaptive;
-    const chunks = strategyFn(text, { chunkSize, chunkOverlap, batchSize, conversationTurnOrder });
+    let chunks = strategyFn(text, { chunkSize, chunkOverlap, batchSize, conversationTurnOrder });
+    // Chunk Overlap: only for the strategies that split one text by size.
+    const strategyId = STRATEGIES[strategy] ? strategy : 'adaptive';
+    if (OVERLAP_STRATEGIES.has(strategyId) && (strategyId === 'combined' || typeof text === 'string')) {
+        chunks = addOverlap(chunks, chunkOverlap, chunkSize);
+    }
 
     // Add metadata to each chunk
     return chunks.map((chunk, index) => ({
@@ -70,6 +75,36 @@ export async function chunkText(text, options = {}) {
             ...(typeof chunk === 'object' ? chunk.metadata : {}),
         },
     }));
+}
+
+/** Strategies that split one text by size: the only ones Chunk Overlap applies to. */
+const OVERLAP_STRATEGIES = new Set(['adaptive', 'sentence', 'dialogue', 'combined']);
+
+/**
+ * Chunk Overlap: each chunk after the first starts with the end of the chunk
+ * before it (about `overlap` characters, from a word start), so an idea cut at
+ * a chunk border is still whole in one chunk. 0 (the default) changes nothing.
+ * At most half the chunk size is repeated.
+ * @param {string[]} chunks Chunks in text order
+ * @param {number} overlap Characters to repeat
+ * @param {number} chunkSize Target chunk size
+ * @returns {string[]} Chunks with the overlap added
+ */
+export function addOverlap(chunks, overlap, chunkSize) {
+    const wanted = Math.min(Number(overlap) || 0, Math.floor((Number(chunkSize) || 0) / 2));
+    if (!(wanted > 0) || chunks.length < 2 || !chunks.every(chunk => typeof chunk === 'string')) return chunks;
+    return chunks.map((chunk, index) => {
+        if (index === 0) return chunk;
+        const previous = chunks[index - 1];
+        let tail = previous.slice(-wanted);
+        // started inside a word: begin at the next word instead
+        if (tail.length < previous.length && !/\s/.test(previous[previous.length - tail.length - 1])) {
+            const space = tail.search(/\s/);
+            tail = space === -1 ? '' : tail.slice(space);
+        }
+        tail = tail.trim();
+        return tail ? `${tail} ${chunk}` : chunk;
+    });
 }
 
 /**

@@ -5,7 +5,7 @@
  * embedding providers.
  */
 import { describe, it, expect } from 'vitest';
-import { chunkText, groupConversationTurns } from '../core/chunking.js';
+import { chunkText, groupConversationTurns, addOverlap } from '../core/chunking.js';
 
 const words = text => text.split(/\s+/).filter(Boolean);
 
@@ -98,5 +98,49 @@ describe('chat strategies', () => {
         for (const message of chat) {
             expect(chunks.filter(c => c.text.includes(message.mes))).toHaveLength(1);
         }
+    });
+});
+
+describe('chunk overlap', () => {
+    it.each(['adaptive', 'sentence', 'dialogue'])('changes nothing at 0, the default (%s)', async (strategy) => {
+        const plain = await chunkText(doc, { strategy, chunkSize: 120 });
+        const zero = await chunkText(doc, { strategy, chunkSize: 120, chunkOverlap: 0 });
+        expect(zero).toEqual(plain);
+    });
+
+    it('starts each chunk after the first with the end of the one before, from a word start', async () => {
+        const plain = (await chunkText(doc, { strategy: 'adaptive', chunkSize: 120 })).map(c => c.text);
+        const overlapped = (await chunkText(doc, { strategy: 'adaptive', chunkSize: 120, chunkOverlap: 30 })).map(c => c.text);
+        expect(overlapped).toHaveLength(plain.length);
+        expect(overlapped[0]).toBe(plain[0]);
+        for (let i = 1; i < plain.length; i++) {
+            expect(overlapped[i].endsWith(plain[i])).toBe(true);
+            const added = overlapped[i].slice(0, overlapped[i].length - plain[i].length).trim();
+            if (!added) continue; // the previous chunk's last word alone was longer than the overlap
+            expect(added.length).toBeLessThanOrEqual(30);
+            // whole words taken from the end of the previous chunk
+            expect(plain[i - 1].endsWith(added)).toBe(true);
+            expect(words(plain[i - 1]).slice(-words(added).length)).toEqual(words(added));
+        }
+    });
+
+    it('repeats at most half the chunk size', () => {
+        const chunks = ['alpha beta gamma delta epsilon zeta', 'next chunk'];
+        const [, second] = addOverlap(chunks, 200, 20);
+        expect(second.length - 'next chunk'.length - 1).toBeLessThanOrEqual(10);
+        expect(second.endsWith('next chunk')).toBe(true);
+    });
+
+    it('takes nothing when the overlap would start inside the only word', () => {
+        expect(addOverlap(['Supercalifragilistic', 'second'], 5, 100)).toEqual(['Supercalifragilistic', 'second']);
+    });
+
+    it('is not applied to strategies that do not split by size', async () => {
+        const chat = [{ mes: 'One message here', is_user: true }, { mes: 'Another message', is_user: false }];
+        const plain = await chunkText(chat, { strategy: 'per_message' });
+        expect(await chunkText(chat, { strategy: 'per_message', chunkOverlap: 50 })).toEqual(plain);
+        const paragraphs = 'First paragraph text.\n\nSecond paragraph text.';
+        expect(await chunkText(paragraphs, { strategy: 'paragraph', chunkOverlap: 50 }))
+            .toEqual(await chunkText(paragraphs, { strategy: 'paragraph' }));
     });
 });

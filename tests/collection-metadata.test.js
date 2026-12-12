@@ -19,6 +19,7 @@ import {
     getChatCollectionPolicy,
     applyChatCollectionPolicy,
     filterActiveCollections,
+    effectiveChunkOverlap,
 } from '../core/collection-metadata.js';
 
 describe('collection metadata activation policies', () => {
@@ -151,5 +152,22 @@ describe('collection metadata activation policies', () => {
     it('should not activate a collection with no triggers, conditions, lock or Always Active', async () => {
         setCollectionMeta('document_plain', { enabled: true, triggers: [], conditions: { enabled: false, rules: [] } });
         await expect(shouldCollectionActivate('document_plain', { currentChatId: 'chat-1', collectionDecisions: [] })).resolves.toBe(false);
+    });
+});
+
+// Chunk Overlap was recorded (50 by default) long before it was applied; a
+// collection recorded then has chunks without overlap and must be chunked
+// again without it.
+describe('effective chunk overlap of a recorded collection', () => {
+    it('is none for a collection recorded before overlap was applied, whatever it recorded', () => {
+        expect(effectiveChunkOverlap({ strategy: 'adaptive', chunkOverlap: 50 })).toBe(0);
+        expect(effectiveChunkOverlap({ strategy: 'adaptive' })).toBe(0);
+        expect(effectiveChunkOverlap(null)).toBe(0);
+    });
+
+    it('is the recorded value for a collection made since', () => {
+        expect(effectiveChunkOverlap({ chunkOverlap: 80, overlapApplied: true })).toBe(80);
+        expect(effectiveChunkOverlap({ chunkOverlap: 0, overlapApplied: true })).toBe(0);
+        expect(effectiveChunkOverlap({ chunkOverlap: 'junk', overlapApplied: true })).toBe(0);
     });
 });
