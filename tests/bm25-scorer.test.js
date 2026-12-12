@@ -465,27 +465,32 @@ describe('applyBM25Scoring', () => {
         expect(results).toEqual(testResults);
     });
 
-    it('should add BM25 scores to results', () => {
+    it('should add BM25 scores to results, normalised so the best keyword match is 1', () => {
         const scored = applyBM25Scoring(testResults, 'quick fox');
-        expect(scored[0].bm25Score).toBeDefined();
-        expect(scored[0].normalizedBM25).toBeDefined();
-        expect(scored[0].vectorScore).toBeDefined();
+        const byText = Object.fromEntries(scored.map(r => [r.text, r]));
+        expect(Math.max(...scored.map(r => r.normalizedBM25))).toBeCloseTo(1, 10);
+        for (const r of scored) expect(r.normalizedBM25).toBeGreaterThanOrEqual(0);
+        // documents without "quick" or "fox" get no keyword score
+        expect(byText['A lazy sleeping cat'].bm25Score).toBe(0);
+        expect(byText['Dogs running in park'].normalizedBM25).toBe(0);
+        expect(byText['The quick brown fox'].bm25Score).toBeGreaterThan(0);
     });
 
-    it('should preserve original score', () => {
+    it('should keep the original vector score', () => {
         const scored = applyBM25Scoring(testResults, 'fox');
-        expect(scored[0].originalScore).toBeDefined();
+        for (const r of scored) {
+            const input = testResults.find(t => t.text === r.text);
+            expect(r.originalScore).toBe(input.score);
+            expect(r.vectorScore).toBe(input.score);
+        }
     });
 
-    it('should calculate combined score', () => {
-        const scored = applyBM25Scoring(testResults, 'fox', {
-            alpha: 0.5,
-            beta: 0.5
-        });
-        // Combined score should be between min and max of components
-        scored.forEach(r => {
-            expect(r.score).toBeDefined();
-        });
+    it('should combine as alpha x vector score + beta x normalised BM25', () => {
+        const scored = applyBM25Scoring(testResults, 'fox', { alpha: 0.7, beta: 0.3 });
+        for (const r of scored) expect(r.score).toBeCloseTo(0.7 * r.vectorScore + 0.3 * r.normalizedBM25, 12);
+        // keyword evidence can lift a document above one with a better vector score
+        const lifted = applyBM25Scoring(testResults, 'sleeping cat', { alpha: 0.5, beta: 0.5 });
+        expect(lifted[0].text).toBe('A lazy sleeping cat');
     });
 
     it('should re-rank results by combined score', () => {

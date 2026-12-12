@@ -63,7 +63,7 @@ export const RETRY_BACKOFF_MULTIPLIER = 2;
 export const DEFAULT_CHUNK_SIZE = 500;
 
 /** Default overlap between chunks in characters */
-export const DEFAULT_CHUNK_OVERLAP = 50;
+export const DEFAULT_CHUNK_OVERLAP = 0; // off by default (chunks as before Chunk Overlap worked)
 
 /** Characters to search back when finding sentence boundaries */
 export const SENTENCE_SEARCH_WINDOW = 50;

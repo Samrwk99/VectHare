@@ -281,6 +281,7 @@ function createModalHtml(data, historyIndex = 0) {
                             <div class="vecthare-debug-query-full" style="display: none;">
                                 <pre>${escapeHtml(data.query)}</pre>
                             </div>
+                            ${describeTimings(data) ? `<div class="vecthare-debug-timing"><small>${escapeHtml(describeTimings(data))}</small></div>` : ''}
                         </div>
                     </div>
 
@@ -905,6 +906,30 @@ function foundBySearch(data) {
 }
 
 /** How "already in context" was decided for this recall. */
+function formatDuration(ms) {
+    const value = Number(ms) || 0;
+    return value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(1)} s`;
+}
+
+/**
+ * Where this recall's time went: the query embedding (or that it was reused
+ * from a recent recall with the same text) and searching the collections.
+ * Empty when the recall recorded no timings.
+ */
+export function describeTimings(data) {
+    const t = data?.timings;
+    if (!t || !Number.isFinite(t.totalMs)) return '';
+    const embeddings = Array.isArray(t.embeddings) ? t.embeddings : [];
+    let embedding;
+    if (!embeddings.length) embedding = 'query embedded by each search';
+    else if (embeddings.every(e => e.how === 'remembered')) embedding = 'query embedding reused (same text as a recent recall)';
+    else if (embeddings.some(e => e.how === 'failed')) embedding = `query embedding failed after ${formatDuration(t.embedMs)} (each search embedded it)`;
+    else embedding = `query embedding ${formatDuration(t.embedMs)}`;
+    const parts = [embedding];
+    if (Number.isFinite(t.searchMs)) parts.push(`searching ${formatDuration(t.searchMs)}`);
+    return `Took ${formatDuration(t.totalMs)}: ${parts.join(', ')}`;
+}
+
 function describeInContextCheck(data) {
     const c = data.contextLine;
     if (!c) return 'Dedup Depth';
@@ -1686,7 +1711,7 @@ SETTINGS
   Min Chat Length: ${s.min_chat_length ?? 0} (current: ${s.chatLength} messages)
   Temporal Weighting: ${s.temporal_decay?.enabled ? `ON - ${s.temporal_decay.summary}` : 'OFF'}
   Already in Context: ${describeInContextCheck(d)}${d.contextPlacement?.moves?.length ? `\n  Placement: ${describePlacement(d.contextPlacement)}` : ''}
-
+${describeTimings(d) ? `\nTIMING\n  ${describeTimings(d)}${(d.timings.perCollection || []).map(c => `\n  ${c.collectionId}: ${formatDuration(c.ms)}${c.failed ? ' (failed)' : ''}`).join('')}\n` : ''}
 PIPELINE RESULTS
   Vector Search: ${foundBySearch(d)} found${d.skippedInContext ? `, ${d.skippedInContext} already in context` : ''}${d.staleChunksDropped ? `, ${d.staleChunksDropped} stale` : ''}${d.disabledDropped ? `, ${d.disabledDropped} disabled` : ''}, ${st.initial?.length || 0} kept
   After Threshold: ${st.afterThreshold?.length || 0} passed (threshold: ${s.threshold})

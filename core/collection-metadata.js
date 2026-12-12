@@ -663,6 +663,19 @@ function buildInitialVectorizationConfig(settings, chunking) {
 }
 
 /** A snapshot failure must not block the vectorization it describes. */
+/**
+ * The Chunk Overlap a recorded Content Vectorizer chunking really used. Until
+ * overlap worked it was recorded (50 by default) but never applied, so a record
+ * without the overlapApplied mark means none.
+ * @param {object|null|undefined} chunking Recorded (or intended) chunking
+ * @returns {number} Characters of overlap
+ */
+export function effectiveChunkOverlap(chunking) {
+    if (!chunking || chunking.overlapApplied !== true) return 0;
+    const value = Number(chunking.chunkOverlap);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 export function createInitialVectorizationConfig(settings, chunking) {
     try {
         return buildInitialVectorizationConfig(settings, chunking);
@@ -1387,8 +1400,10 @@ export function compareInitialVectorizationConfig(original, intended, operation)
         if (sized.includes(original.chunking.strategy) || sized.includes(intended.chunking.strategy)) {
             check('chunking.chunkSize', original.chunking.chunkSize,
                 intended.chunking.chunkSize, { required: true });
+            // Chunk Overlap changes the chunks of the same strategies.
+            check('chunking.chunkOverlap', effectiveChunkOverlap(original.chunking),
+                effectiveChunkOverlap(intended.chunking), { required: true });
         }
-        // chunkOverlap is recorded but not consumed by current chunkText strategies.
     }
     check('hashing.algorithm', original.hashing.algorithm,
         intended.hashing.algorithm, { required: true });
@@ -1662,6 +1677,9 @@ export async function resolveCollectionOperationSettings(collectionId, currentSe
             if (original.chunking[key] !== undefined) effectiveChunking[key] =
                 JSON.parse(JSON.stringify(original.chunking[key]));
         }
+        // the overlap its chunks really have (none if recorded before overlap worked)
+        effectiveChunking.chunkOverlap = effectiveChunkOverlap(original.chunking);
+        effectiveChunking.overlapApplied = true;
     }
 
     const intended = createInitialVectorizationConfig(settings, effectiveChunking);

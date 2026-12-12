@@ -13,7 +13,8 @@ import { vhLog } from '../utils/log.js';
 
 import { extension_settings, getContext } from '../../../../extensions.js';
 import { vecthareState } from './vecthare-store.js';
-import { queryCollection } from './core-vector-api.js';
+import { queryCollection, createQueryVectorCache, prepareQueryVectors } from './core-vector-api.js';
+import AsyncUtils from '../utils/async-utils.js';
 import {
     getCollectionMeta,
     isCollectionEnabled,
@@ -77,15 +78,33 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
     // Get all enabled lorebook collections that pass activation filters
     const lorebookCollections = await getEnabledLorebookCollections(settings, searchContext);
 
-    for (const collection of lorebookCollections) {
+    // The query is embedded once (and reused from a recent recall with the
+    // same text), then the lorebooks are searched at the same time. Entries
+    // are collected in lorebook order, as before.
+    const rawIdOf = collection => {
+        // collection.id may be a registry key like 'backend:source:collectionId'
+        // Parse it to extract the actual collectionId used by backends
+        const parsed = parseRegistryKey(collection.id || collection.registryKey || '');
+        return parsed.collectionId || collection.id;
+    };
+    const queryVectorCache = createQueryVectorCache();
+    if (lorebookCollections.length) {
+        await prepareQueryVectors(lorebookCollections.map(rawIdOf), query, settings, queryVectorCache);
+    }
+    const searched = await AsyncUtils.parallel(lorebookCollections.map(collection => async () => {
         try {
-            // collection.id may be a registry key like 'backend:source:collectionId'
-            // Parse it to extract the actual collectionId used by backends
-            const parsed = parseRegistryKey(collection.id || collection.registryKey || '');
-            const rawCollectionId = parsed.collectionId || collection.id;
+            return { results: await queryCollection(rawIdOf(collection), query, topK, settings, queryVectorCache) };
+        } catch (error) {
+            return { error };
+        }
+    }), 4);
 
-            // Query this lorebook collection (use raw collection ID)
-            const results = await queryCollection(rawCollectionId, query, topK, settings);
+    for (let index = 0; index < lorebookCollections.length; index++) {
+        const collection = lorebookCollections[index];
+        try {
+            const rawCollectionId = rawIdOf(collection);
+            if (searched[index].error) throw searched[index].error;
+            const results = searched[index].results;
 
             if (results && results.metadata) {
                 for (let i = 0; i < results.metadata.length; i++) {

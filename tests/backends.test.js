@@ -76,6 +76,7 @@ import { LanceDBBackend } from '../backends/lancedb.js';
 import { QdrantBackend } from '../backends/qdrant.js';
 import { MilvusBackend } from '../backends/milvus.js';
 import { VectorBackend } from '../backends/backend-interface.js';
+import { llamaCppMaxTokens, LLAMACPP_DEFAULT_MAX_TOKENS } from '../backends/provider-params.js';
 
 // =============================================================================
 // TEST UTILITIES
@@ -374,6 +375,67 @@ describe('StandardBackend', () => {
         });
     });
 
+    describe('search through the plugin (VH-097)', () => {
+        beforeEach(() => { backend.pluginAvailable = true; });
+
+        it('uses the plugin search, which returns real similarity scores, and passes a ready query vector', async () => {
+            fetchMock.mockResolvedValueOnce(mockFetchResponse({ results: [{ hash: 1, text: 'One', score: 0.83, metadata: { index: 4 } }] }));
+            const result = await backend.queryCollection('c', 'question', 5, defaultSettings, [0.1, 0.2]);
+            expect(fetchMock.mock.calls[0][0]).toBe('/api/plugins/similharity/chunks/query');
+            const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+            expect(body.queryVector).toEqual([0.1, 0.2]);
+            expect(body.backend).toBe('vectra');
+            expect(result.metadata[0]).toMatchObject({ hash: 1, text: 'One', score: 0.83, index: 4 });
+        });
+
+        it("falls back to SillyTavern's search when the plugin search fails", async () => {
+            fetchMock
+                .mockResolvedValueOnce(mockFetchError(500, 'plugin down'))
+                .mockResolvedValueOnce(mockFetchResponse({ hashes: [7], metadata: [{ text: 'Seven' }] }));
+            const result = await backend.queryCollection('c', 'question', 5, defaultSettings);
+            expect(fetchMock.mock.calls[1][0]).toBe('/api/vector/query');
+            expect(result.hashes).toEqual([7]);
+        });
+    });
+
+    describe('embedQuery (VH-145: one query embedding shared by every collection)', () => {
+        beforeEach(() => { backend.pluginAvailable = true; });
+
+        // The shared vector must be the one the plugin's own search would make:
+        // every field that reaches the embedding provider has to be identical.
+        const routingOnly = ['text', 'searchText', 'isQuery', 'collectionId', 'topK', 'threshold', 'backend', 'queryVector'];
+        const embeddingFields = body => Object.fromEntries(Object.entries(body).filter(([k]) => !routingOnly.includes(k)));
+
+        it.each([
+            ['llama.cpp at its own address', { source: 'llamacpp', use_alt_endpoint: true, alt_endpoint_url: 'http://10.0.0.5:8081', llamacpp_max_tokens: 2048 }],
+            ['Ollama with keep', { source: 'ollama', use_alt_endpoint: true, alt_endpoint_url: 'http://10.0.0.5:11434', ollama_keep: true }],
+            ['Cohere (asymmetric: query input type)', { source: 'cohere' }],
+            ['Transformers', { source: 'transformers' }],
+        ])('sends the same embedding fields as its own search: %s', async (_label, extra) => {
+            const settings = { ...defaultSettings, ...extra };
+            fetchMock.mockResolvedValue(mockFetchResponse({ embedding: [0.5, 0.5], results: [] }));
+            await backend.embedQuery('question', settings);
+            await backend.queryCollection('c', 'question', 5, settings);
+            const [embedCall, searchCall] = fetchMock.mock.calls;
+            expect(embedCall[0]).toBe('/api/plugins/similharity/get-embedding');
+            const embedBody = JSON.parse(embedCall[1].body);
+            expect(embedBody.isQuery).toBe(true);
+            expect(embedBody.text).toBe('question');
+            expect(embeddingFields(embedBody)).toEqual(embeddingFields(JSON.parse(searchCall[1].body)));
+        });
+
+        it.each([
+            ['the plugin is not installed', () => { backend.pluginAvailable = false; }],
+            ['the request fails', () => fetchMock.mockResolvedValueOnce(mockFetchError(500, 'down'))],
+            ['the answer is not a usable vector', () => fetchMock.mockResolvedValueOnce(mockFetchResponse({ embedding: [0.1, Number.NaN] }))],
+            ['the answer is empty', () => fetchMock.mockResolvedValueOnce(mockFetchResponse({ embedding: [] }))],
+            ['the network throws', () => fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'))],
+        ])('returns null (each search then embeds as before) when %s', async (_label, arrange) => {
+            arrange();
+            await expect(backend.embedQuery('question', defaultSettings)).resolves.toBeNull();
+        });
+    });
+
     describe('queryMultipleCollections', () => {
         it('should query multiple collections', async () => {
             fetchMock.mockResolvedValueOnce(mockFetchResponse({
@@ -389,8 +451,9 @@ describe('StandardBackend', () => {
                 defaultSettings
             );
 
-            expect(result.col1).toBeDefined();
-            expect(result.col2).toBeDefined();
+            expect(result.col1.hashes).toEqual([1]);
+            expect(result.col2.hashes).toEqual([2]);
+            expect(result.col2.metadata[0]).toMatchObject({ text: 'B', score: 0.8 });
         });
 
         it('should fallback to individual queries on multi-query failure', async () => {
@@ -409,8 +472,10 @@ describe('StandardBackend', () => {
                 defaultSettings
             );
 
-            expect(result.col1).toBeDefined();
-            expect(result.col2).toBeDefined();
+            // each collection keeps its own results, not the other's
+            expect(result.col1.hashes).toEqual([1]);
+            expect(result.col2.hashes).toEqual([2]);
+            expect(fetchMock).toHaveBeenCalledTimes(3);
         });
     });
 
@@ -1124,5 +1189,53 @@ describe('Cross-Backend Consistency', () => {
         expect(lancedbBackend.supportsHybridSearch()).toBe(false);
         expect(qdrantBackend.supportsHybridSearch()).toBe(true);
         expect(milvusBackend.supportsHybridSearch()).toBe(true);
+    });
+});
+
+// VH-143: LanceDB and Milvus did not send the provider's own settings, so with
+// llama.cpp (or Ollama, vLLM) at another address inserts went to localhost.
+describe('embedding provider settings on LanceDB and Milvus (VH-143)', () => {
+    let fetchMock;
+    beforeEach(() => {
+        fetchMock = vi.fn(async () => mockFetchResponse({ results: [], success: true }));
+        global.fetch = fetchMock;
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    const settings = { ...defaultSettings, source: 'llamacpp', use_alt_endpoint: true, alt_endpoint_url: 'http://10.0.0.5:8081', llamacpp_max_tokens: 1024 };
+    const itemsWithoutVectors = [{ hash: 1, text: 'One', index: 0 }];
+
+    it.each([
+        ['LanceDB', () => new LanceDBBackend(), 'test-collection'],
+        ['Milvus', () => new MilvusBackend(), 'vh:chat:abc123'],
+    ])('%s sends the llama.cpp address and batch size with inserts and searches', async (_name, make, id) => {
+        const backend = make();
+        await backend.insertVectorItems(id, itemsWithoutVectors, settings);
+        await backend.queryCollection(id, 'question', 5, settings);
+        const bodies = fetchMock.mock.calls
+            .filter(([url]) => /chunks\/(insert|query)/.test(url))
+            .map(([, init]) => JSON.parse(init.body));
+        expect(bodies.length).toBeGreaterThanOrEqual(2);
+        for (const body of bodies) {
+            expect(body.apiUrl).toBe('http://10.0.0.5:8081');
+            expect(body.maxTokensPerText).toBe(1024);
+        }
+    });
+});
+
+// VH-142: "Max tokens per text" for llama.cpp (the server's -ub). A value the
+// server cannot use must fall back to the default, never reach the plugin.
+describe('llama.cpp max tokens per text (VH-142)', () => {
+    it.each([
+        [undefined, LLAMACPP_DEFAULT_MAX_TOKENS],
+        [2048, 2048],
+        ['512', 512],
+        [16, 16],
+        [8, LLAMACPP_DEFAULT_MAX_TOKENS],
+        [1.5, LLAMACPP_DEFAULT_MAX_TOKENS],
+        [-1, LLAMACPP_DEFAULT_MAX_TOKENS],
+        ['abc', LLAMACPP_DEFAULT_MAX_TOKENS],
+    ])('setting %p gives %i', (value, expected) => {
+        expect(llamaCppMaxTokens({ llamacpp_max_tokens: value })).toBe(expected);
     });
 });

@@ -33,6 +33,8 @@ import {
     throwIfSourceInvalid,
     primeChunkHashClaims,
     resolveEmbeddingSettingsForEdit,
+    createQueryVectorCache,
+    prepareQueryVectors,
 } from './core-vector-api.js';
 import { isBackendAvailable, getBackend } from '../backends/backend-manager.js';
 import { applyDecayToResults, applySceneAwareDecay, applyNostalgiaToResults } from './temporal-decay.js';
@@ -3050,6 +3052,13 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
                 if (isVectorizationStopped()) requireReconciliationAfterStop(collectionId);
                 break;
             }
+            // A generation started: leave the rest for the next pass (it runs
+            // when the reply arrives), so this message's recall does not wait
+            // behind more of this sync's embedding requests. Nothing is lost.
+            if (!bypassAutoSync && itemsProcessed > 0 && isGenerating()) {
+                vhLog(`VectHare: Sync paused for a generation with ${queue.size} item(s) still pending (completed work kept)`);
+                break;
+            }
             // #41: submit several groups per embed/insert request instead of one
             // request per group, bounded by Insert Batch Size and this pass's
             // own item budget. A failed slot is retried as whole groups on a
@@ -3542,7 +3551,8 @@ async function queryAndMergeCollections(activeCollections, queryText, settings, 
 
     // #52: one embedding per embedding configuration for the whole retrieval,
     // instead of one per collection.
-    const queryVectorCache = new Map();
+    const queryVectorCache = createQueryVectorCache();
+    const searchTimings = [];
 
     // C10: collections that return nothing because they were skipped or failed.
     const ragIssues = [];
@@ -3556,9 +3566,11 @@ async function queryAndMergeCollections(activeCollections, queryText, settings, 
     let staleChunksDropped = 0;
 
     const queryOne = async (collectionId) => {
+        const searchStarted = Date.now();
         try {
             const queryResults = await queryCollection(collectionId, queryText, candidateTopK,
                 settings, queryVectorCache, ragIssues);
+            searchTimings.push({ collectionId, ms: Date.now() - searchStarted });
 
             // TRACE: Vector query results for this collection
             addTrace(debugData, 'vector_search', `Query completed for ${collectionId}`, {
@@ -3644,6 +3656,7 @@ async function queryAndMergeCollections(activeCollections, queryText, settings, 
 
             return liveChunks;
         } catch (error) {
+            searchTimings.push({ collectionId, ms: Date.now() - searchStarted, failed: true });
             console.warn(`VectHare: Failed to query collection ${collectionId}:`, error.message);
             addTrace(debugData, 'vector_search', `Query failed for ${collectionId}`, {
                 error: error.message
@@ -3653,15 +3666,26 @@ async function queryAndMergeCollections(activeCollections, queryText, settings, 
         }
     };
 
-    // P3: collections are queried 4 at a time. The first runs alone so the
-    // shared query-vector cache is filled once before the others reuse it.
-    // Results keep the collection order.
+    // P3: collections are queried 4 at a time, all of them at once now: the
+    // query is embedded first (once per embedding configuration), so no search
+    // has to wait for another to fill the shared cache. Results keep the
+    // collection order.
     const perCollection = [];
     if (activeCollections.length) {
-        perCollection.push(await queryOne(activeCollections[0]));
+        const embedStarted = Date.now();
+        await prepareQueryVectors(activeCollections, queryText, settings, queryVectorCache);
+        const embedMs = Date.now() - embedStarted;
+        const searchStarted = Date.now();
         perCollection.push(...await AsyncUtils.parallel(
-            activeCollections.slice(1).map(collectionId => () => queryOne(collectionId)),
+            activeCollections.map(collectionId => () => queryOne(collectionId)),
             RAG_QUERY_CONCURRENCY));
+        debugData.timings = {
+            ...(debugData.timings || {}),
+            embedMs,
+            embeddings: [...queryVectorCache.timings],
+            searchMs: Date.now() - searchStarted,
+            perCollection: activeCollections.map(id => searchTimings.find(t => t.collectionId === id)).filter(Boolean),
+        };
     }
     for (const list of perCollection) chunksForVisualizer.push(...list);
 
@@ -4770,6 +4794,8 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
         return;
     }
     armContextLine(type || 'normal', contextSize);
+    const recallStarted = Date.now();
+    const noteRecallTime = data => { data.timings = { ...(data.timings || {}), totalMs: Date.now() - recallStarted }; };
     vhLog(`🐰 VectHare: rearrangeChat called (type: ${type}, chat length: ${chat?.length || 0})`);
     // VH-109: pick up other tabs' changes first (one small request). A tab
     // whose copy of the store is out of date looked for a collection another
@@ -5146,6 +5172,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
                 reason: 'All chunks already in current context',
                 skippedCount: skippedDuplicates.length
             });
+            noteRecallTime(debugData);
             setLastSearchDebug(debugData);
             return;
         }
@@ -5191,6 +5218,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
             verified: injection.verified
         });
 
+        noteRecallTime(debugData);
         setLastSearchDebug(debugData);
         vhLog(`VectHare: ✅ Injected ${chunksToInject.length} chunks (${skippedDuplicates.length} skipped - already in context)`);
 

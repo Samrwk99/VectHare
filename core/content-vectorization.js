@@ -23,6 +23,7 @@ import {
     requireCollectionOperationSettings, resolveCollectionOperationSettings,
     snapshotCollectionOperationSettings,
     assertCollectionOperationSettingsStable,
+    effectiveChunkOverlap,
 } from './collection-metadata.js';
 import { registerCollection } from './collection-loader.js';
 import { getBackend } from '../backends/backend-manager.js';
@@ -64,13 +65,18 @@ export function getContentVectorizerChunkingConfig(contentType, settings) {
     const chunkOptions = {
         strategy: settings.strategy || type.defaultStrategy,
         chunkSize: settings.chunkSize || type.defaults.chunkSize,
-        chunkOverlap: settings.chunkOverlap || type.defaults.chunkOverlap,
+        // 0 is a real choice (off), so it is not replaced by a default
+        chunkOverlap: settings.chunkOverlap ?? type.defaults.chunkOverlap,
         conversationTurnOrder: settings.conversation_turn_order || 'user_character',
     };
     return {
         pipeline: 'content-vectorizer', contentType, ...chunkOptions,
         chunkSize: chunkOptions.chunkSize === undefined ? DEFAULT_CHUNK_SIZE : chunkOptions.chunkSize,
         chunkOverlap: chunkOptions.chunkOverlap === undefined ? DEFAULT_CHUNK_OVERLAP : chunkOptions.chunkOverlap,
+        // Chunk Overlap is applied to this collection's chunks. Collections
+        // recorded without this mark were chunked with none, whatever their
+        // recorded chunkOverlap says (effectiveChunkOverlap).
+        overlapApplied: true,
         // Batch size only means something for Message Batch (others record 4, as before).
         batchSize: chunkOptions.strategy === 'message_batch' ? clampBatchSize(settings.batchSize) : 4,
         ...(contentType === 'character' ? {
@@ -239,6 +245,8 @@ export async function vectorizeContent({ contentType, source, settings }) {
             for (const key of ['strategy', 'chunkSize', 'chunkOverlap', 'fields', 'keywordLevel', 'keywordBaseWeight', 'batchSize']) {
                 if (resolved.chunking[key] !== undefined) settings[key] = resolved.chunking[key];
             }
+            // an existing collection is chunked again as it was (no overlap if recorded before overlap worked)
+            settings.chunkOverlap = effectiveChunkOverlap(resolved.chunking);
             if (resolved.chunking.conversationTurnOrder !== undefined) {
                 settings.conversation_turn_order = resolved.chunking.conversationTurnOrder;
             }
@@ -264,7 +272,7 @@ export async function vectorizeContent({ contentType, source, settings }) {
         const chunkOptions = {
             strategy: settings.strategy || type.defaultStrategy,
             chunkSize: settings.chunkSize || type.defaults.chunkSize,
-            chunkOverlap: settings.chunkOverlap || type.defaults.chunkOverlap,
+            chunkOverlap: settings.chunkOverlap ?? type.defaults.chunkOverlap ?? DEFAULT_CHUNK_OVERLAP,
             conversationTurnOrder: settings.conversation_turn_order || 'user_character',
             batchSize: (settings.strategy || type.defaultStrategy) === 'message_batch' ? clampBatchSize(settings.batchSize) : 4,
         };

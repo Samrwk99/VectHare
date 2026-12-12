@@ -25,6 +25,9 @@ vi.mock('../../../../../script.js', () => ({
 
 vi.mock('../core/core-vector-api.js', () => ({
     queryCollection: vi.fn(),
+    // the query is embedded once before the lorebooks are searched (VH-145)
+    createQueryVectorCache: vi.fn(() => Object.assign(new Map(), { timings: [] })),
+    prepareQueryVectors: vi.fn(async () => {}),
 }));
 
 vi.mock('../core/collection-metadata.js', () => ({
@@ -65,7 +68,7 @@ vi.mock('../core/conditional-activation.js', () => ({
 
 import { getContext } from '../../../../extensions.js';
 import { setExtensionPrompt, getCurrentChatId } from '../../../../../script.js';
-import { queryCollection } from '../core/core-vector-api.js';
+import { queryCollection, prepareQueryVectors } from '../core/core-vector-api.js';
 import { getCollectionMeta, isCollectionEnabled, shouldCollectionActivate, applyChatCollectionPolicy } from '../core/collection-metadata.js';
 import { parseRegistryKey, buildLorebookCollectionId } from '../core/collection-ids.js';
 import { buildSearchContext } from '../core/conditional-activation.js';
@@ -341,7 +344,7 @@ describe('getSemanticWorldInfoEntries', () => {
             { lorebooksOnly: true }
         );
         expect(queryCollection).toHaveBeenCalledTimes(1);
-        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_selected', 'query', 3, settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_selected', 'query', 3, settings, expect.any(Map));
     });
 
     it('should suppress other lorebooks when an exclusive lorebook passes activation', async () => {
@@ -364,7 +367,7 @@ describe('getSemanticWorldInfoEntries', () => {
         await getSemanticWorldInfoEntries(['query'], [], settings);
 
         expect(queryCollection).toHaveBeenCalledTimes(1);
-        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_exclusive', 'query', 3, settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_exclusive', 'query', 3, settings, expect.any(Map));
     });
 
     it('should handle query errors gracefully', async () => {
@@ -380,6 +383,41 @@ describe('getSemanticWorldInfoEntries', () => {
         const result = await getSemanticWorldInfoEntries(['query'], [], settings);
 
         expect(result).toEqual([]);
+    });
+
+    // VH-145: the lorebooks are searched at the same time with one shared query
+    // embedding; what is returned must not depend on which answers first.
+    it('should keep the other lorebooks\' entries when one lorebook fails', async () => {
+        const settings = {
+            enabled_world_info: true, world_info_threshold: 0.3, world_info_top_k: 3,
+            vecthare_collection_registry: ['lorebook_global_bad', 'lorebook_global_good'],
+        };
+        queryCollection.mockImplementation(async id => {
+            if (id.includes('bad')) throw new Error('backend refused');
+            return { hashes: [9], metadata: [{ uid: 'good1', text: 'Good entry', score: 0.9 }] };
+        });
+        const result = await getSemanticWorldInfoEntries(['query'], [], settings);
+        expect(result.map(e => e.uid)).toEqual(['good1']);
+    });
+
+    it('should embed once for all lorebooks and keep lorebook order for equal scores, whichever answers first', async () => {
+        const settings = {
+            enabled_world_info: true, world_info_threshold: 0.3, world_info_top_k: 3,
+            vecthare_collection_registry: ['lorebook_global_first', 'lorebook_global_second'],
+        };
+        getCollectionMeta.mockImplementation(id => ({ sourceName: id.includes('first') ? 'First' : 'Second' }));
+        queryCollection.mockImplementation(async id => {
+            // the first lorebook answers last
+            await new Promise(resolve => setTimeout(resolve, id.includes('first') ? 30 : 0));
+            return { hashes: [1], metadata: [{ uid: id, text: id, score: 0.5 }] };
+        });
+        const result = await getSemanticWorldInfoEntries(['query'], [], settings);
+        expect(result.map(e => e.lorebookName)).toEqual(['First', 'Second']);
+        expect(prepareQueryVectors).toHaveBeenCalledTimes(1);
+        const [ids, , , cache] = prepareQueryVectors.mock.calls[0];
+        expect(ids).toHaveLength(2);
+        // every search gets the cache the embedding was put in
+        for (const call of queryCollection.mock.calls) expect(call[4]).toBe(cache);
     });
 
     it('should use default query depth when not specified', async () => {
@@ -400,7 +438,8 @@ describe('getSemanticWorldInfoEntries', () => {
             expect.any(String),
             'msg3\nmsg4\nmsg5',
             expect.any(Number),
-            settings
+            settings,
+            expect.any(Map)
         );
     });
 
@@ -422,7 +461,8 @@ describe('getSemanticWorldInfoEntries', () => {
             expect.any(String),
             'msg4\nmsg5',
             expect.any(Number),
-            settings
+            settings,
+            expect.any(Map)
         );
     });
 
@@ -787,7 +827,8 @@ describe('applySemanticEntriesToPrompt', () => {
             expect.any(String),
             'User message',
             expect.any(Number),
-            settings
+            settings,
+            expect.any(Map)
         );
     });
 

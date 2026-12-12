@@ -227,10 +227,10 @@ function createModal() {
                                 <div class="vecthare-cv-slider-row" id="vecthare_cv_overlap_row">
                                     <label>
                                         Chunk Overlap
-                                        <span class="vecthare-cv-value" id="vecthare_cv_overlap_val">50</span> chars
+                                        <span class="vecthare-cv-value" id="vecthare_cv_overlap_val">Off</span> chars
                                     </label>
                                     <input type="range" id="vecthare_cv_overlap"
-                                           min="0" max="200" step="10" value="50">
+                                           min="0" max="200" step="10" value="0">
                                     <div class="vecthare-cv-slider-hints">
                                         <span>Off</span>
                                         <span>High</span>
@@ -769,7 +769,8 @@ function updateChunkingSection(type) {
     // Get strategy-specific defaults if available
     const strategyDefaults = currentStrategy || {};
     const chunkSize = currentSettings.chunkSize || strategyDefaults.defaultSize || defaults.chunkSize;
-    const chunkOverlap = currentSettings.chunkOverlap || strategyDefaults.defaultOverlap || defaults.chunkOverlap;
+    // 0 (off) is a real choice; off unless chosen
+    const chunkOverlap = Number(currentSettings.chunkOverlap ?? strategyDefaults.defaultOverlap ?? defaults.chunkOverlap ?? 0) || 0;
 
     // Update size controls values
     $('#vecthare_cv_chunk_size').val(chunkSize);
@@ -2492,7 +2493,7 @@ async function previewChunks() {
             chunks = await chunkText(contentText, {
                 strategy: currentSettings.strategy || type.defaultStrategy,
                 chunkSize: currentSettings.chunkSize || type.defaults.chunkSize,
-                chunkOverlap: currentSettings.chunkOverlap || type.defaults.chunkOverlap,
+                chunkOverlap: currentSettings.chunkOverlap ?? type.defaults.chunkOverlap ?? 0,
                 conversationTurnOrder: currentSettings.conversation_turn_order || 'user_character',
                 batchSize: clampBatchSize(currentSettings.batchSize),
             });

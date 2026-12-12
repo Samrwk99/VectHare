@@ -34,7 +34,7 @@ import {
     isChatCollectionWriteActive, tryBeginChatCollectionDelete, endChatCollectionDelete, chatStoreDestination,
     getChatOwner, normChat, requestFreshChatCollection,
 } from './core/collection-ids.js';
-import { purgeAllVectorIndexes, purgeVectorIndex } from './core/core-vector-api.js';
+import { purgeAllVectorIndexes, purgeVectorIndex, forgetQueryVectors } from './core/core-vector-api.js';
 import { getChatCollectionId } from './core/chat-vectorization.js';
 import { getDefaultDecaySettings } from './core/temporal-decay.js';
 import { migrateOldEnabledKeys, deleteCollectionMeta, forgetAllLegacyCollectionKeys, renameChatPolicy, renameCharacterPolicies, renameChatLocks, renameCharacterLocks, fillStorageLocators } from './core/collection-metadata.js';
@@ -1151,6 +1151,7 @@ jQuery(async () => {
         // when the host reuses the same chat array (A -> B -> A).
         noteChatSwitch();
         forgetContextLine();
+        forgetQueryVectors();
         refreshContextReadout();
         // Invalidate all cached status and outstanding reads for the prior chat.
         invalidateSavedVectorizationStatus();
