@@ -136,15 +136,17 @@ export function getDefaultDecayForType(collectionType) {
     const globalSettings = extension_settings.vecthare || {};
     const globalEnabled = globalSettings.default_decay_enabled ?? false;
     const globalType = globalSettings.default_decay_type || 'decay';
+    // VH-153: the rest is set in Default Collection Settings.
+    const chosen = globalSettings.new_collection_settings?.temporalDecay || {};
 
     const baseDefaults = {
         enabled: globalEnabled,
         type: globalType,
-        mode: 'exponential',
-        halfLife: 50,
-        linearRate: 0.01,
-        minRelevance: 0.3,
-        maxBoost: 2.0,
+        mode: chosen.mode ?? 'exponential',
+        halfLife: chosen.halfLife ?? 50,
+        linearRate: chosen.linearRate ?? 0.01,
+        minRelevance: chosen.minRelevance ?? 0.3,
+        maxBoost: chosen.maxBoost ?? 2.0,
         sceneAware: false,
     };
 
@@ -152,7 +154,8 @@ export function getDefaultDecayForType(collectionType) {
     if (collectionType === 'chat') {
         return {
             ...baseDefaults,
-            sceneAware: globalEnabled, // Only enable scene-aware if decay is enabled
+            // Only enable scene-aware if decay is enabled
+            sceneAware: globalEnabled && chosen.sceneAware !== false,
         };
     }
 
@@ -390,7 +393,8 @@ export const TRANSFERABLE_COLLECTION_FIELDS = [
     'displayName', 'description', 'tags', 'color', 'enabled', 'autoSync',
     'alwaysActive', 'lockMode', 'forceMode', 'exclusiveWhenActive', 'exclusiveScope',
     'triggers', 'triggerMatchMode', 'triggerCaseSensitive', 'triggerScanDepth',
-    'conditions', 'temporalDecay', 'context', 'xmlTag',
+    'conditions', 'temporalDecay', 'context', 'xmlTag', 'position', 'depth',
+    'lockedToChatIds', 'lockedToChatId', 'lockedToCharacterIds', 'newCollectionSettingsApplied',
 ];
 
 /**
@@ -417,6 +421,12 @@ export function carryOverCollectionPreferences(fromCollectionId, toCollectionId)
     }
     const fields = Object.keys(carried);
     if (fields.length) setCollectionMeta(toCollectionId, carried);
+    // Chats that force the replaced collection go on with its replacement.
+    for (const policy of Object.values(vecthareState().chatCollectionPolicies || {})) {
+        if (!Array.isArray(policy?.selectedCollections)) continue;
+        policy.selectedCollections = policy.selectedCollections.map(id =>
+            (collectionKeysMatch(id, fromCollectionId) ? toCollectionId : id));
+    }
     return fields;
 }
 
@@ -467,6 +477,11 @@ export function transferCollectionAnnotations(fromCollectionId, toCollectionId, 
         saveChunkMetadata(hash, annotation, toCollectionId);
         transferred++;
     }
+    // VH-157: chunk groups too, with the members the replacement contains.
+    const groups = (getStoredCollectionRecord(fromCollectionId)?.record.groups || [])
+        .map(group => ({ ...group, members: (group.members || []).filter(hash => allowed.has(String(hash))) }))
+        .filter(group => group.members.length);
+    if (groups.length && !getCollectionMeta(toCollectionId).groups?.length) setCollectionMeta(toCollectionId, { groups });
     return { transferred, skipped };
 }
 
@@ -516,6 +531,65 @@ export function setCollectionMeta(collectionId, data) {
 
     persistVectHareStore();
     vhLog(`VectHare: Updated metadata for collection ${key}`);
+}
+
+// ---------------------------------------------------------------------------
+// VH-152: when a collection was last changed or used
+// ---------------------------------------------------------------------------
+// The record is not rewritten each time: a run saves every few seconds, a chat recalls at every message.
+const STAMP_EVERY_MS = { chunksChangedAt: 30000, lastUsed: 300000 };
+const activityHere = new Map(); // "field, collection id" -> time, exact for this page
+const stampLater = new Set();
+const activityKey = (field, id) => `${field}\u0000${id}`;
+
+function noteActivity(collectionId, field) {
+    const id = parseRegistryKey(collectionId).collectionId || collectionId;
+    if (!id) return;
+    const key = activityKey(field, id);
+    const now = Date.now();
+    activityHere.set(key, now);
+    // Only on a record that exists: a stamp must not bring back a removed one.
+    const record = getStoredCollectionRecord(id)?.record;
+    if (!record) return;
+    if (now - (Number(record[field]) || 0) >= STAMP_EVERY_MS[field]) {
+        setCollectionMeta(id, { [field]: now });
+    } else if (!stampLater.has(key)) {
+        // The last one of a series is recorded too, a little later.
+        stampLater.add(key);
+        setTimeout(() => {
+            stampLater.delete(key);
+            if (getStoredCollectionRecord(id)) setCollectionMeta(id, { [field]: activityHere.get(key) });
+        }, STAMP_EVERY_MS[field]).unref?.();
+    }
+}
+
+/** Chunks of a collection were added, changed or removed just now. */
+export const noteChunksChanged = collectionId => noteActivity(collectionId, 'chunksChangedAt');
+
+/** Chunks of these collections were just given to the model (a mere search does not count). */
+export function noteCollectionsUsed(collectionIds) {
+    for (const id of new Set(collectionIds)) {
+        try { noteActivity(id, 'lastUsed'); } catch { /* the order is a convenience */ }
+    }
+}
+
+/**
+ * When something last happened to a collection: created, changed or used.
+ * @returns {number} Milliseconds, 0 when nothing is known
+ */
+export function lastCollectionActivity(collectionId) {
+    const id = parseRegistryKey(collectionId).collectionId || collectionId;
+    const record = getStoredCollectionRecord(id)?.record || {};
+    const time = value => {
+        const ms = typeof value === 'number' ? value : Date.parse(value ?? '');
+        return Number.isFinite(ms) ? ms : 0;
+    };
+    const known = Math.max(...['chunksChangedAt', 'lastUsed'].flatMap(field =>
+        [activityHere.get(activityKey(field, id)) || 0, time(record[field])]),
+        time(record.createdAt), time(record.rebuildStartedAt), time(getBoundChatDetails(id)?.createdAt));
+    // When the record was made: only the creation time if nothing better is known
+    // (an old collection gets its record when it is first opened or changed).
+    return known || time(record.recordCreatedAt);
 }
 
 /**
@@ -1507,10 +1581,10 @@ export async function checkCollectionOperationSettings(collectionId, settings, o
 // VH-044: RAG reads each active collection's saved settings on every
 // generation. They change only when the collection is (re)made, moved, imported
 // or deleted, so RAG keeps what it read for a short while. Only RAG uses this
-// (writes always read fresh). The cache is emptied by any database change in
-// this tab, by a reload of VectHare's metadata from another tab or device, and
+// (writes always read fresh). An entry goes when its collection changes in
+// this tab, all of them on a reload of VectHare's metadata from another tab or device, and
 // each entry expires after RAG_SAVED_CONFIG_TTL_MS as a backstop.
-const RAG_SAVED_CONFIG_TTL_MS = 60 * 1000;
+const RAG_SAVED_CONFIG_TTL_MS = 10 * 60 * 1000;
 const ragSavedConfigCache = new Map();
 let ragCacheListening = false;
 
@@ -1526,7 +1600,9 @@ export function forgetRagSavedConfig(collectionId = null) {
 function listenForRagCacheChanges() {
     if (ragCacheListening || typeof window === 'undefined' || !window.addEventListener) return;
     ragCacheListening = true;
-    window.addEventListener('vecthare:database-changed', () => ragSavedConfigCache.clear());
+    // VH-160: only the collection that changed is read again. (Auto-sync changes this chat's
+    // at every message; all the others were re-read too, one after the other.)
+    window.addEventListener('vecthare:database-changed', event => forgetRagSavedConfig(event?.detail?.collectionId ?? null));
     window.addEventListener('vecthare:store-reloaded', () => ragSavedConfigCache.clear());
 }
 
@@ -1818,20 +1894,21 @@ function ensureChatCollectionPoliciesObject() {
 function chatPolicyIdentityKey(owner, chat) {
     return owner && chat ? JSON.stringify([owner.type, String(owner.id), normChat(chat)]) : null;
 }
-function chatPolicyKeys(chatId) {
+function chatPolicyKeys(chatId, owner = null) {
     const legacy = String(chatId);
     let identity = null;
     try {
         const ctx = getContext();
-        if (ctx && normChat(ctx.chatId) === normChat(chatId)) {
+        if (owner) identity = chatPolicyIdentityKey(owner, chatId); // a chat that need not be the open one
+        else if (ctx && normChat(ctx.chatId) === normChat(chatId)) {
             identity = chatPolicyIdentityKey(getChatOwner(ctx), chatId);
         }
     } catch { identity = null; }
     return { identity, legacy };
 }
-function readStoredChatPolicy(chatId) {
+function readStoredChatPolicy(chatId, owner = null) {
     const policies = vecthareState().chatCollectionPolicies;
-    const { identity, legacy } = chatPolicyKeys(chatId);
+    const { identity, legacy } = chatPolicyKeys(chatId, owner);
     if (identity && policies[identity]) return policies[identity];
     return policies[legacy] || {};
 }
@@ -1902,12 +1979,12 @@ export function renameCharacterPolicies(oldAvatar, newAvatar) {
     if (changed) persistVectHareStore();
 }
 
-export function getChatCollectionPolicy(chatId) {
+export function getChatCollectionPolicy(chatId, owner = null) {
     if (!chatId || !ensureChatCollectionPoliciesObject()) {
         return { ...defaultChatCollectionPolicy, selectedCollections: [] };
     }
 
-    const stored = readStoredChatPolicy(chatId);
+    const stored = readStoredChatPolicy(chatId, owner);
     // A copy: callers modify the returned list before saving it, and the
     // stored list may be another chat's (filename fallback, U5).
     const selectedCollections = Array.isArray(stored.selectedCollections) ? [...stored.selectedCollections] : [];
@@ -1924,19 +2001,19 @@ export function getChatCollectionPolicy(chatId) {
  * @param {string} chatId Chat identifier
  * @param {object} policy Partial policy data
  */
-export function setChatCollectionPolicy(chatId, policy) {
+export function setChatCollectionPolicy(chatId, policy, owner = null) {
     if (!chatId || !ensureChatCollectionPoliciesObject()) {
         return;
     }
 
-    const existing = getChatCollectionPolicy(chatId);
+    const existing = getChatCollectionPolicy(chatId, owner);
     const selectedCollections = Array.isArray(policy.selectedCollections)
         ? [...new Set(policy.selectedCollections.map(String))]
         : existing.selectedCollections;
 
     // U5: written under the chat's identity when it is known (the current
     // chat); otherwise under the filename as before.
-    const { identity, legacy } = chatPolicyKeys(chatId);
+    const { identity, legacy } = chatPolicyKeys(chatId, owner);
     vecthareState().chatCollectionPolicies[identity || legacy] = {
         ...existing,
         ...policy,
@@ -1952,13 +2029,13 @@ export function setChatCollectionPolicy(chatId, policy) {
  * @param {string} chatId Chat identifier
  * @param {string} collectionId Collection identifier or registry key
  */
-export function addCollectionToChatPolicy(chatId, collectionId) {
+export function addCollectionToChatPolicy(chatId, collectionId, owner = null) {
     if (!chatId || !collectionId) return;
-    const policy = getChatCollectionPolicy(chatId);
+    const policy = getChatCollectionPolicy(chatId, owner);
     if (!policy.selectedCollections.some(id => collectionKeysMatch(id, collectionId))) {
         policy.selectedCollections.push(String(collectionId));
     }
-    setChatCollectionPolicy(chatId, policy);
+    setChatCollectionPolicy(chatId, policy, owner);
 }
 
 /**
@@ -2612,26 +2689,6 @@ export function ensureCollectionMeta(collectionId, initialData = {}) {
     }
 }
 
-/**
- * Updates lastUsed timestamp and increments queryCount
- * Called when a collection is queried
- * @param {string} collectionId Collection identifier
- */
-export function recordCollectionUsage(collectionId) {
-    if (!collectionId) {
-        return;
-    }
-
-    ensureCollectionsObject();
-
-    const existing = vecthareState().collections[collectionId];
-    if (existing) {
-        existing.lastUsed = Date.now();
-        existing.queryCount = (existing.queryCount || 0) + 1;
-        persistVectHareStore();
-    }
-}
-
 // ============================================================================
 // ACTIVATION TRIGGERS (Primary Method)
 // ============================================================================
@@ -3120,6 +3177,24 @@ export function adoptDefaultDecayForNewCollection(collectionId, collectionType) 
     const stored = key ? vecthareState().collections[key] : null;
     if (stored?.temporalDecay) return;
     setCollectionMeta(collectionId, { temporalDecay: getDefaultDecayForType(collectionType) });
+}
+
+/**
+ * VH-153: before the default temporal weighting changes, collections without a
+ * saved weighting (which follow the default) are given the one they have now:
+ * a default is for collections made afterwards.
+ */
+export function keepDecayOfExistingCollections() {
+    if (!ensureCollectionsObject()) return;
+    const state = vecthareState();
+    const ids = new Set([...Object.keys(state.collections), ...(state.registry || [])]
+        .map(key => parseRegistryKey(key).collectionId || key));
+    for (const id of ids) {
+        if (hasOwnDecaySettings(id)) continue;
+        // (A record made only for this says nothing about the collection's age.)
+        const isNew = !getStoredCollectionRecord(id);
+        setCollectionMeta(id, { temporalDecay: getCollectionDecaySettings(id), ...(isNew ? { recordCreatedAt: null } : {}) });
+    }
 }
 
 /** Whether the collection's record holds its own temporal weighting. */

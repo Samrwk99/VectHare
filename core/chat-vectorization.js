@@ -18,11 +18,11 @@ import { settleInserts, isNetworkFailure, waitForConnection, ConnectionLostError
 import { getModelField } from './providers.js';
 import { getStringHash as calculateHash, waitUntilCondition, onlyUnique, uuidv4 } from '../../../../utils.js';
 import { isUnitStrategy, groupConversationTurns } from './chunking.js';
-import { extractChatKeywords, extractBM25Keywords } from './keyword-boost.js';
+import { extractChatKeywords, extractBM25Keywords, byBoostedScore, uncappedScore } from './keyword-boost.js';
 import { cleanText } from './text-cleaning.js';
 import { stripGeneratedKeywordSuffix } from '../utils/keyword-suffix.js';
 import { applyPromptRegexToMemories, loadMemoryRegexEngine } from './memory-regex.js';
-import { clampBatchSize } from './collection-defaults.js';
+import { clampBatchSize, applyNewCollectionSettings } from './collection-defaults.js';
 import { LIVE_CHAT_STRATEGIES } from './content-types.js';
 import { estimateContextLine, messagesDisplacedBy, countTokens, armContextLine, disarmContextLine, normalGenerationInFlight, isTextCompletion, MAX_DEPTH } from './context-line.js';
 import {
@@ -53,6 +53,7 @@ import {
     readInitialVectorizationConfig,
     resolveCollectionOperationSettings,
     snapshotCollectionOperationSettings,
+    noteCollectionsUsed,
     assertCollectionOperationSettingsStable,
     compareInitialVectorizationConfig,
     carryOverCollectionPreferences,
@@ -72,7 +73,7 @@ import {
     isVectorizationStopped,
     getStopSignal,
 } from './vectorization-control.js';
-import { buildSearchContext, filterChunksByConditions, processChunkLinks } from './conditional-activation.js';
+import { buildSearchContext, filterChunksByConditions, processChunkLinks, pickWithHardLinks, chunkLinksOf, asksForLorebooks, findActiveLorebookEntries } from './conditional-activation.js';
 import { getChunkMetadata, getCollectionMeta, setCollectionMeta, deleteChunkMetadata, adoptDefaultDecayForNewCollection } from './collection-metadata.js';
 import { flushVectHareStore, persistVectHareStore, assertStoreAuthoritative, refreshStoreIfStale } from './vecthare-store.js';
 import { acquireLease } from './leases.js';
@@ -441,6 +442,12 @@ const reverseSyncGeneration = new Map();
 // VectHare+: guards against concurrent vectorizeAll runs (they share one
 // singleton progress panel and would interleave Pause/Stop wiring)
 let vectorizeRunActive = false;
+let vectorizeRunCollection = null; // the collection a manual run writes, for the Database Browser
+
+/** VH-152: the collection a manual Vectorize / Sync is working on right now, or null. */
+export function getVectorizingCollection() {
+    return vectorizeRunActive ? vectorizeRunCollection : null;
+}
 
 // VectHare+ R9: true when the most recently ended run was ended by the user's
 // Stop button. Consumed by the resume check (index.js) so a deliberate stop
@@ -497,6 +504,7 @@ function tryAcquireVectorizationRun() {
         return false;
     }
     vectorizeRunActive = true;
+    vectorizeRunCollection = null;
     lastRunStoppedByUser = false; // R9: fresh run clears any prior user-stop
     return true;
 }
@@ -1170,7 +1178,7 @@ async function rebuildChatCollectionLeased(settings, batchSize) {
         }
     };
     try {
-        if (!result?.success) throw new Error('vectorization did not complete');
+        if (!result?.success) throw new Error(result?.reason || 'vectorization did not complete');
         followRun = progressTracker.beginFollowUp(phaseText('Verifying new collection', 1, 3), 85);
         if (!isChatTargetCurrent(target, stagedCollectionId)) {
             throw new Error('the chat changed during the rebuild');
@@ -2304,6 +2312,7 @@ async function recoverEmptyFirstSyncPreflight(collectionId, settings) {
     config.identityLedger = 1;
     if (!await saveInitialVectorizationConfig(collectionId, config, settings)) return null;
     setCollectionMeta(collectionId, { firstInsertConfig: null });
+    adoptNewCollectionDefaults(collectionId);
     return resolveCollectionOperationSettings(collectionId, settings, 'sync-chat', chatConfigChunking(settings));
 }
 
@@ -2352,6 +2361,7 @@ async function adoptInterruptedFirstInsert(collectionId, settings, candidates, k
                 old.token ?? 'missing');
             if (!await saveInitialVectorizationConfig(collectionId, { ...candidate, identityLedger: 1 }, resolved.settings)) continue;
             setCollectionMeta(collectionId, { firstInsertConfig: null });
+            adoptNewCollectionDefaults(collectionId);
             console.info(`VectHare: Recovered ${inventory.size} chunk(s) of an interrupted first vectorization of ${collectionId}`);
             return await resolveCollectionOperationSettings(collectionId, settings, 'sync-chat', chatConfigChunking(settings));
         } catch (error) {
@@ -2359,6 +2369,14 @@ async function adoptInterruptedFirstInsert(collectionId, settings, candidates, k
         }
     }
     return null;
+}
+
+/** A chat's collection has just been created: it starts with the user's defaults. */
+function adoptNewCollectionDefaults(collectionId) {
+    adoptDefaultDecayForNewCollection(collectionId, 'chat');
+    try { applyNewCollectionSettings(collectionId); } catch (error) {
+        console.warn('VectHare: Default Collection Settings could not be applied:', error);
+    }
 }
 
 /** Whether chunks without saved settings come from an interrupted first run (and not from an older VectHare). */
@@ -2392,7 +2410,7 @@ function filterSceneDisabledChunks(chunks) {
  * @param {object} settings VectHare settings
  * @returns {Promise<object[]>} Filtered chunks
  */
-async function applyChunkConditions(chunks, chat, settings) {
+async function applyChunkConditions(chunks, chat, settings, situation) {
     // First filter out chunks disabled by scenes
     let filtered = filterSceneDisabledChunks(chunks);
 
@@ -2413,10 +2431,10 @@ async function applyChunkConditions(chunks, chat, settings) {
 
     // Build search context for condition evaluation
     const context = buildSearchContext(chat, settings.query || 10, chunksWithConditions, {
-        generationType: settings.generationType || 'normal',
-        isGroupChat: settings.isGroupChat || false,
-        currentCharacter: settings.currentCharacter || null,
-        activeLorebookEntries: settings.activeLorebookEntries || [],
+        generationType: situation.generationType,
+        isGroupChat: situation.isGroupChat,
+        currentCharacter: situation.currentCharacter,
+        activeLorebookEntries: chunksWithConditions.some(chunk => asksForLorebooks(chunk.conditions)) ? await situation.lorebooks() : [],
         activationHistory: window.VectHare_ActivationHistory || {}
     });
 
@@ -2767,7 +2785,9 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
         // NOTE: Registration happens AFTER first successful insert to prevent ghosts.
         let isRegistered = false;
         let initialConfigRecorded = false;
-        if (!cachedPlan) manualPanel?.setPhase('Checking collection…');
+        // Logged for the first batch only: every later one does the same.
+        const firstPass = { log: !(manualPanel?.stats?.embedBatches > 0) };
+        if (!cachedPlan) manualPanel?.setPhase('Checking collection…', firstPass);
         const existingHashes = cachedPlan ? cachedPlan.existingHashes : new Set(
             (await getSavedHashes(collectionId, settings, false, getStopSignal())).map(hash => String(hash))
         );
@@ -2784,17 +2804,19 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             const config = identityNew ? initialConfig : capturedConfig;
             if (!config) throw new Error('Collection identity configuration unavailable');
             try {
-                manualPanel?.setPhase('Comparing with chat…');
+                manualPanel?.setPhase('Comparing with chat…', firstPass);
                 identityLedger = await readChatIdentityLedger(collectionId, settings, config, identityNew);
                 if (identityNew && (identityLedger.messages.length || identityLedger.groups.length ||
                     identityLedger.state !== 'clean')) {
                     // Only an interrupted first insert can be reset. An empty
                     // backend by itself is not proof that old UID history is safe
                     // to discard (for example after an external collection purge).
-                    if (identityLedger.state !== 'dirty' ||
-                        !identityLedger.pending?.insertHashes?.length ||
-                        identityLedger.pending.deleteHashes.length ||
-                        identityLedger.groups.some(group => group.indexed)) {
+                    // VH-155: a first batch of which nothing could be saved (the embedding
+                    // server did not answer) ends "clean", with groups that were never
+                    // stored. It is as unproven as an interrupted one, and as harmless.
+                    const neverStored = !identityLedger.groups.some(group => group.indexed) &&
+                        !identityLedger.pending?.deleteHashes?.length;
+                    if (!neverStored) {
                         throw new Error('Unregistered collection has historical identity ledger; manual recovery required');
                     }
                     const saved = await readInitialVectorizationConfig(collectionId, settings);
@@ -2881,14 +2903,14 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
 
                 // Compare to the state used to plan groups, including changes
                 // before this inventory read as well as while it was pending.
-                manualPanel?.setPhase('Checking collection…');
+                manualPanel?.setPhase('Checking collection…', firstPass);
                 const collectionData = await getSavedHashes(collectionId, settings, true, getStopSignal(), Boolean(identityLedger) || settings.vector_backend === 'qdrant');
                 if (!isChatTargetCurrent(target, collectionId)) return syncDeferred();
                 if (!groupedChatUnchanged()) {
                     console.info('VectHare: Chat changed after Sync grouping; reverse cleanup deferred');
                     return syncDeferred();
                 }
-                manualPanel?.setPhase('Comparing with chat…');
+                manualPanel?.setPhase('Comparing with chat…', firstPass);
                 const keepHashes = new Set(groupedItems.map(item => String(item.hash)));
                 const allStoredHashes = Array.isArray(collectionData) ? collectionData : (collectionData?.hashes || []);
 
@@ -3150,7 +3172,7 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             initialConfigRecorded = await saveInitialVectorizationConfig(collectionId, initialConfig, settings);
             if (!initialConfigRecorded) return;
             setCollectionMeta(collectionId, { verifiedPurgeDestination: null, firstInsertConfig: null });
-            adoptDefaultDecayForNewCollection(collectionId, 'chat');
+            adoptNewCollectionDefaults(collectionId);
         };
         // Registered after the first saved chunk (prevents ghost collections).
         const registerWritten = () => {
@@ -3212,6 +3234,7 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
                 recordChatStore(collectionId, settings);
                 manualPanel?.beginEmbedTiming(); // S4
                 let outcome;
+                let savedInSlot = 0;
                 try {
                     // saved/total come from the plugin's own record of what is stored.
                     outcome = await insertVectorItems(collectionId, chunks, settings, (saved, total, phase, embedded) => {
@@ -3222,6 +3245,13 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
                         manualPanel.updateCurrentItem(`This batch: ${saved}/${total} saved` +
                             `${embedded > saved ? `, ${embedded} embedded` : ''}`, { log: false });
                     }, getStopSignal(), { shouldStop: giveWay,
+                        onSave: count => {
+                            savedInSlot += count;
+                            registerWritten(); // it exists from here on, also for the Database Browser
+                            if (!manualPanel?.isCurrentRun(manualPanelRunId)) return;
+                            const doneNow = Math.min(groupsDoneAtStart + groupsCompleted + savedInSlot, groupedItems.length);
+                            manualPanel.log(`Saved ${count} chunk${count === 1 ? '' : 's'} · ${doneNow}/${groupedItems.length} stored`);
+                        },
                         initialConfig: existingHashes.size === 0 && wasUnregistered && !initialConfigRecorded ? initialConfig : null });
                 } finally {
                     manualPanel?.endEmbedTiming();
@@ -3295,7 +3325,7 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
         let batchInventory = null;
         let ledgerFinished = true;
         if (identityLedger) {
-            if (manualPanel && manualPanel.isCurrentRun(manualPanelRunId)) manualPanel.setPhase('Saving…');
+            if (manualPanel && manualPanel.isCurrentRun(manualPanelRunId)) manualPanel.setPhase('Checking what was saved…', { log: false });
             // A partial batch remains dirty unless all planned writes can be
             // confirmed. Never save optimistic `indexed:true` records.
             // P1: with a cached plan, the inventory is the previous one plus a
@@ -3825,7 +3855,7 @@ async function queryAndMergeCollections(activeCollections, queryText, settings, 
     // apart from "the search found nothing".
     debugData.skippedInContext = beforeInContext - chunksForVisualizer.length;
 
-    chunksForVisualizer.sort((a, b) => b.score - a.score);
+    chunksForVisualizer.sort(byBoostedScore); // (later sorts keep this order among equals)
     // The overfetched candidates are deliberately kept here: the threshold,
     // decay, condition and deduplication stages all remove chunks, and trimming
     // to top-K this early left fewer memories than configured with no
@@ -3918,7 +3948,7 @@ async function expandSummaryChunks(chunks, activeCollections, settings, debugDat
                         // Found parent - create expanded chunk with parent's text but summary's score
                         const expandedChunk = {
                             ...summaryChunk,
-                            hash: parentHash, // Use parent's hash for deduplication
+                            hash: parentData.hash ?? parentHash, // Use parent's hash for deduplication
                             text: parentData.text || parentData.mes || '(parent text not found)',
                             metadata: {
                                 ...parentData,
@@ -3979,7 +4009,15 @@ async function expandSummaryChunks(chunks, activeCollections, settings, debugDat
         finalCount: expandedChunks.length
     });
 
-    return expandedChunks;
+    // VH-159: the parents used to stay behind every other result, whatever their
+    // score, so they rarely made it into the prompt; and a parent the search had
+    // also found itself was there twice.
+    const best = new Map();
+    for (const chunk of expandedChunks) {
+        const key = JSON.stringify([chunk.collectionId, String(chunk.hash)]);
+        if (!best.has(key) || chunk.score > best.get(key).score) best.set(key, chunk);
+    }
+    return [...best.values()].sort((a, b) => b.score - a.score);
 }
 
 /**
@@ -4155,7 +4193,7 @@ async function applyTemporalDecayStage(chunks, chat, settings, threshold, debugD
  * @param {object} debugData Debug tracking object
  * @returns {Promise<object[]>} Chunks that passed conditions
  */
-async function applyConditionsStage(chunks, chat, settings, debugData) {
+async function applyConditionsStage(chunks, chat, settings, debugData, situation) {
     const beforeCount = chunks.length;
     // PERF: Build a Map of hash -> chunk data for tracking instead of copying entire array
     const chunkDataByHash = new Map(chunks.map(c => [c.hash, { score: c.score, conditions: c.metadata?.conditions }]));
@@ -4165,7 +4203,7 @@ async function applyConditionsStage(chunks, chat, settings, debugData) {
         hasConditions: chunks.some(c => c.metadata?.conditions)
     });
 
-    const filtered = await applyChunkConditions(chunks, chat, settings);
+    const filtered = await applyChunkConditions(chunks, chat, settings, situation);
 
     // Record which chunks were dropped by conditions
     const afterConditionsHashes = new Set(filtered.map(c => c.hash));
@@ -4226,7 +4264,7 @@ async function applyGroupsAndLinksStage(chunks, activeCollections, settings, deb
         const meta = getCollectionMeta(collectionId);
         if (meta.groups && meta.groups.length > 0) {
             for (const group of meta.groups) {
-                allGroups.push(group);
+                allGroups.push({ ...group, collectionId });
                 if (group.mode === 'inclusive') inclusiveCount++;
                 else if (group.mode === 'exclusive') exclusiveCount++;
             }
@@ -4247,7 +4285,7 @@ async function applyGroupsAndLinksStage(chunks, activeCollections, settings, deb
 
         // Process groups
         const groupResult = processChunkGroups(chunks, allGroups, allChunksMap, {
-            softBoost: settings.group_soft_boost || 0.15
+            softBoost: settings.group_soft_boost ?? 0.15
         });
 
         processedChunks = groupResult.chunks;
@@ -4303,14 +4341,13 @@ async function applyGroupsAndLinksStage(chunks, activeCollections, settings, deb
             const mergedMetadata = mergeVirtualLinks(chunkMetadataMap, groupResult.virtualLinks);
 
             // Process links (both explicit and group-generated)
-            const linkResult = processChunkLinks(processedChunks, mergedMetadata, settings.group_soft_boost || 0.15);
+            const linkResult = processChunkLinks(processedChunks, mergedMetadata, settings.group_soft_boost ?? 0.15);
             processedChunks = linkResult.chunks;
 
             // Handle hard-linked chunks that need to be fetched
-            // Note: Fetching missing hard-linked chunks would require additional backend calls
-            // and complex deduplication logic. Currently, hard links only boost already-matched chunks.
+            // (Those the search did not find are read later, for the chunks that are really used.)
             if (linkResult.missingHardLinks && linkResult.missingHardLinks.length > 0) {
-                addTrace(debugData, 'groups', `Hard links require ${linkResult.missingHardLinks.length} additional chunks (not fetched)`, {
+                addTrace(debugData, 'groups', `Hard links require ${linkResult.missingHardLinks.length} additional chunks`, {
                     hashes: linkResult.missingHardLinks.map(h => String(h).substring(0, 8))
                 });
             }
@@ -4330,13 +4367,13 @@ async function applyGroupsAndLinksStage(chunks, activeCollections, settings, deb
             // Filter to only chunks with explicit links
             const chunksWithLinks = new Map();
             for (const [hash, meta] of chunkMetadataMap) {
-                if (meta.links && meta.links.length > 0) {
+                if (chunkLinksOf(meta).length > 0) {
                     chunksWithLinks.set(hash, meta);
                 }
             }
 
             if (chunksWithLinks.size > 0) {
-                const linkResult = processChunkLinks(processedChunks, chunksWithLinks, settings.group_soft_boost || 0.15);
+                const linkResult = processChunkLinks(processedChunks, chunksWithLinks, settings.group_soft_boost ?? 0.15);
                 processedChunks = linkResult.chunks;
 
                 const boostedByExplicitLinks = processedChunks.filter(c => c.softLinked && !c.groupBoosted);
@@ -4354,13 +4391,13 @@ async function applyGroupsAndLinksStage(chunks, activeCollections, settings, deb
         const chunkMetadataMap = new Map();
         for (const chunk of processedChunks) {
             const meta = getChunkMetadata(chunk.hash, chunk.collectionId) || {};
-            if (meta.links && meta.links.length > 0) {
+            if (chunkLinksOf(meta).length > 0) {
                 chunkMetadataMap.set(String(chunk.hash), meta);
             }
         }
 
         if (chunkMetadataMap.size > 0) {
-            const linkResult = processChunkLinks(processedChunks, chunkMetadataMap, settings.group_soft_boost || 0.15);
+            const linkResult = processChunkLinks(processedChunks, chunkMetadataMap, settings.group_soft_boost ?? 0.15);
             processedChunks = linkResult.chunks;
 
             const boostedByExplicitLinks = processedChunks.filter(c => c.softLinked && !c.groupBoosted);
@@ -4377,6 +4414,54 @@ async function applyGroupsAndLinksStage(chunks, activeCollections, settings, deb
     });
 
     return processedChunks;
+}
+
+/**
+ * VH-157: chunks that must appear although this search did not find them: the target
+ * of a Force link or hard group when a chunk linked to it is used, and one member of
+ * a mandatory group. They still have to be enabled, meet their own conditions, and
+ * not be in the context already. Costs a request only where such a link or group exists.
+ * @returns {Promise<object[]>}
+ */
+async function fetchDemandedChunks(chosen, dedupResult, activeCollections, chat, settings, debugData, situation, inContextView) {
+    const present = new Set([...chosen, ...dedupResult.skipped].map(chunk => String(chunk.hash)));
+    const wanted = new Map(); // collection id -> hashes, in the order they are wanted
+    const want = (collectionId, hash) => {
+        if (present.has(String(hash))) return;
+        present.add(String(hash));
+        wanted.set(collectionId, [...(wanted.get(collectionId) || []), String(hash)]);
+    };
+    for (const chunk of chosen) for (const target of chunk.hardLinks || []) want(chunk.collectionId, target);
+    const mandatory = activeCollections.flatMap(collectionId => (getCollectionMeta(collectionId).groups || [])
+        .filter(group => group.mode === 'exclusive' && group.mandatory && group.members?.length &&
+            !group.members.some(hash => present.has(String(hash))))
+        .map(group => ({ ...group, collectionId })));
+    for (const group of mandatory) for (const hash of group.members) want(group.collectionId, hash);
+
+    const found = [];
+    for (const [collectionId, hashes] of wanted) {
+        try {
+            const own = await resolveEmbeddingSettingsForEdit(collectionId, settings);
+            const records = own ? await readInventoryForHashes(collectionId, own, hashes) : new Map();
+            for (const hash of hashes) {
+                const metadata = records.get(hash)?.[0];
+                const note = getChunkMetadata(hash, collectionId);
+                if (!metadata || note?.disabled === true || note?.enabled === false) continue;
+                found.push({ hash: metadata.hash, metadata, text: metadata.text, score: 0, originalScore: 0, similarity: 0,
+                    index: metadata.messageId || metadata.index || 0, collectionId, decayApplied: false, demanded: true });
+            }
+        } catch (error) {
+            console.warn(`VectHare: linked chunks of ${collectionId} could not be read:`, error.message);
+        }
+    }
+    if (!found.length) return [];
+    const allowed = deduplicateChunks(await applyChunkConditions(found, chat, settings, situation), chat, settings, debugData, inContextView).toInject;
+    // Of a mandatory group one member is enough: the first that can be used.
+    const surplus = new Set(mandatory.flatMap(group =>
+        group.members.map(String).filter(hash => allowed.some(chunk => String(chunk.hash) === hash)).slice(1)));
+    const result = allowed.filter(chunk => !surplus.has(String(chunk.hash)));
+    addTrace(debugData, 'groups', `Fetched ${result.length} chunk(s) that links or mandatory groups ask for`, {});
+    return result;
 }
 
 /**
@@ -4782,9 +4867,9 @@ async function injectChunksIntoPrompt(chunksToInject, settings, debugData, conte
     let groupIndex = 0;
 
     for (const [key, group] of positionGroups) {
-        // Build text for this position group (no global wrapper - that goes on outermost only)
-        const groupSettings = { ...settings, rag_context: '', rag_xml_tag: '' };
-        const groupText = buildNestedInjectionText(group.chunks, groupSettings);
+        // Each place gets the global context and tag: they are separate prompts,
+        // so nothing else would tell the model what the text is.
+        const groupText = buildNestedInjectionText(group.chunks, settings);
 
         vhLog(`[VectHare Injection Control] Position group ${groupIndex + 1}/${positionGroups.size}: key="${key}", chunks=${group.chunks.length}, textLength=${groupText.length}`);
         group.chunks.forEach((chunk, idx) => {
@@ -4986,12 +5071,21 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
         // === STAGE 3: Filter by activation conditions ===
         let activeCollections = [];
         const collectionDecisions = [];
+        // VH-158: what conditions are judged by, the same for collections and chunks.
+        let lorebooksAsked = null;
+        const situation = {
+            generationType: type || 'normal',
+            isGroupChat: getContext().groupId != null,
+            currentCharacter: getContext().name2 || null,
+            lorebooks: () => (lorebooksAsked ??= findActiveLorebookEntries(chat)), // asked only when a condition needs it
+        };
         if (hasCollections) {
             const searchContext = buildSearchContext(chat, settings.query || 10, [], {
-                generationType: type || 'normal',
-                isGroupChat: getContext().groupId != null,
-                currentCharacter: getContext().name2 || null,
-                activeLorebookEntries: [],
+                generationType: situation.generationType,
+                isGroupChat: situation.isGroupChat,
+                currentCharacter: situation.currentCharacter,
+                activeLorebookEntries: collectionsToQuery.some(id => asksForLorebooks(getCollectionMeta(id)?.conditions))
+                    ? await situation.lorebooks() : [],
                 currentChatId: getCurrentChatId(),
                 currentCharacterId: getContext().characterId || null,
                 collectionDecisions
@@ -5107,6 +5201,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
                 if (matchedKeywords.length > 0) {
                     // Chunk matches query keywords - boost to perfect hit
                     const oldScore = chunk.score;
+                    chunk.uncappedScore = uncappedScore(chunk);
                     chunk.keywordMatched = true;
                     chunk.matchedQueryKeywords = matchedKeywords;
                     chunk.score = 1.0; // 100% perfect match
@@ -5155,9 +5250,9 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
                         return {
                             hash,
                             metadata: e.metadata || {},
-                            score: e.score || 1.0,
-                            originalScore: e.score || 1.0,
-                            similarity: e.score || 1.0,
+                            score: e.score ?? 1.0,
+                            originalScore: e.score ?? 1.0,
+                            similarity: e.score ?? 1.0,
                             text: e.content || (Array.isArray(e.key) ? e.key.join(' ') : e.key || ''),
                             index: 0,
                             collectionId: e.collectionId || `vecthare_wi:${e.lorebookName || 'lorebook'}`,
@@ -5193,6 +5288,11 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
             console.warn('VectHare: WorldInfo semantic integration failed', wiError.message);
             addTrace(debugData, 'world_info', 'WorldInfo query failed', { error: wiError.message });
         }
+        // VH-161: the two steps above changed scores and put World Info entries in
+        // front. Without temporal weighting (which sorts) the places were given out
+        // in the old order: a keyword match shown with 100% could be left out for a
+        // memory with a lower score, and any World Info entry came before all of them.
+        chunks.sort(byBoostedScore);
         vhLog(`VectHare: Retrieved ${chunks.length} total chunks from ${activeCollections.length} collections`);
 
         debugData.stages.initial = [...chunks];
@@ -5230,7 +5330,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
         debugData.stats.afterDecay = chunks.length;
 
         // === STAGE 8: Chunk conditions ===
-        chunks = await applyConditionsStage(chunks, chat, settings, debugData);
+        chunks = await applyConditionsStage(chunks, chat, settings, debugData, situation);
         debugData.stages.afterConditions = [...chunks];
         debugData.stats.afterConditions = chunks.length;
 
@@ -5261,12 +5361,14 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
         if (Number.isFinite(injectionLimit) && injectionLimit > 0 &&
             chunksToInject.length > injectionLimit) {
             const forced = chunksToInject.filter(chunk => chunk.forcedByGroup != null);
-            const ranked = chunksToInject.filter(chunk => chunk.forcedByGroup == null)
-                .slice(0, Math.max(0, injectionLimit - forced.length));
+            const ranked = pickWithHardLinks(chunksToInject.filter(chunk => chunk.forcedByGroup == null),
+                injectionLimit - forced.length);
             const keep = new Set([...forced, ...ranked]);
             vhLog(`[VectHare Deduplication] Trimming ${chunksToInject.length} candidates to top-${injectionLimit} (+${forced.length} group-forced)`);
             chunksToInject = chunksToInject.filter(chunk => keep.has(chunk));
         }
+        chunksToInject.push(...await fetchDemandedChunks(chunksToInject, dedupResult, activeCollections, chat, settings,
+            debugData, situation, inContextView));
 
         vhLog(`[VectHare Deduplication] After deduplication: ${chunksToInject.length} to inject, ${skippedDuplicates.length} skipped`);
         if (skippedDuplicates.length > 0) {
@@ -5333,6 +5435,7 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
             verified: injection.verified
         });
 
+        noteCollectionsUsed(chunksToInject.map(chunk => chunk.collectionId).filter(Boolean));
         noteRecallTime(debugData);
         setLastSearchDebug(debugData);
         vhLog(`VectHare: ✅ Injected ${chunksToInject.length} chunks (${skippedDuplicates.length} skipped - already in context)`);
@@ -5433,6 +5536,7 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
         }
 
         runCollectionId = binding.collectionId;
+        vectorizeRunCollection = binding.collectionId;
         await settleInserts(binding.collectionId, settings, getStopSignal(), { leased: true });
 
         // Resolve the original model/grouping for this collection before any
@@ -5602,6 +5706,7 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
         let writesNotReadBack = 0; // VH-094
         let previousRemaining = null;
         let lastFailure = null;
+        let storedTotal = 0; // of this chat, after the last batch
         let dropsInARow = 0;
         // The user asked for this run: what failed earlier is tried again now.
         failedSyncHashes.delete(binding.collectionId);
@@ -5831,6 +5936,7 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
 
             // The denominator follows the current grouping snapshot.
             const storedNow = result.total - result.remaining - (result.waiting || 0);
+            storedTotal = storedNow;
             progressTracker.stats.totalItems = result.total;
             progressTracker.updateEmbeddingProgress(storedNow, result.total);
 
@@ -5870,9 +5976,12 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
         vectorizeRunActive = false;
         resetControlState();
         const waiting = pendingSyncFailures(binding.collectionId);
+        // Not one chunk of this chat is stored: that is a failure, not "vectorized, but".
+        const nothingStored = waiting.count > 0 && totalChunks === 0 && storedTotal <= 0;
         if (waiting.count > 0) {
             if (lastFailure) progressTracker.addError(lastFailure);
-            await endPanel(false, `Finished, but ${waiting.count} chunk(s) could not be stored`);
+            await endPanel(false, nothingStored ? `Nothing could be stored (${waiting.count} chunk(s) failed)`
+                : `Finished, but ${waiting.count} chunk(s) could not be stored`);
         } else {
             progressTracker.complete(true, `Completed ${progressTracker.stats.groupsCompletedThisRun} ${progressUnit.toLowerCase()} this run (${totalChunks} chunks written)`, runId);
         }
@@ -5882,8 +5991,10 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
         // VH-078: say so when some messages could not be stored (they are on retry back-off).
         if (waiting.count > 0) {
             const minutes = Math.max(1, Math.ceil(((waiting.retryAt || Date.now()) - Date.now()) / 60000));
-            toastr.warning(`Chat vectorized, but ${waiting.count} chunk(s) could not be stored. ` +
-                `They are retried automatically in about ${minutes} min, or press Sync Chat again.` +
+            toastr[nothingStored ? 'error' : 'warning'](
+                `${nothingStored ? 'Nothing could be vectorized' : `Chat vectorized, but ${waiting.count} chunk(s) could not be stored`}. ` +
+                (nothingStored ? 'Check that the embedding server can be reached, then press Sync Chat again.'
+                    : `They are retried automatically in about ${minutes} min, or press Sync Chat again.`) +
                 (waiting.reason ? ` Last error: ${waiting.reason}` : ''), 'VectHare', { timeOut: 15000 });
         } else {
             toastr.success('Chat vectorized successfully', 'VectHare');
@@ -5915,7 +6026,8 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
                 console.warn('VectHare: Could not confirm the indexed collection count:', error);
             }
         }
-        return { success: true, chunkCount: totalChunks, indexedChunkCount };
+        return { success: !nothingStored, chunkCount: totalChunks, indexedChunkCount,
+            ...(nothingStored ? { reason: waiting.reason || lastFailure } : {}) };
     } catch (caught) {
         const error = isNetworkFailure(caught) && caught.code !== 'VH_CONNECTION_LOST'
             ? new ConnectionLostError(`The connection to SillyTavern was lost (${caught.message})`) : caught;

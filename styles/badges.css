@@ -37,6 +37,13 @@
     background: color-mix(in srgb, #e879f9 8%, transparent);
 }
 
+/* The collection of the chat that is open now */
+.vecthare-badge-current-chat {
+    color: var(--SmartThemeBodyColor);
+    border-color: var(--SmartThemeBodyColor);
+    background: color-mix(in srgb, var(--SmartThemeBodyColor) 12%, transparent);
+}
+
 /* Status badges */
 .vecthare-badge-success {
     color: #4ade80;  /* Green */

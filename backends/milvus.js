@@ -288,7 +288,7 @@ export class MilvusBackend extends VectorBackend {
             ...getProviderSpecificParams(settings, false),
             filters: scopeFilters, // Pass multitenancy info
             tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
-        }, control);
+        }, control && { ...control, onStorage: where => { void recordWhere(where); } });
 
         if (!response.ok) {
             const failure = await readInsertFailure(response);

@@ -59,6 +59,8 @@ vi.mock('../core/vecthare-store.js', () => ({
 }));
 
 vi.mock('../core/conditional-activation.js', () => ({
+    asksForLorebooks: () => false,
+    findActiveLorebookEntries: async () => [],
     buildSearchContext: vi.fn(() => ({
         recentMessages: [],
         generationType: 'normal',

@@ -64,6 +64,13 @@ function providerModel(settings) {
 // CONSTANTS
 // ============================================================================
 
+/** VH-153: Collection Settings an export used to leave out. Only those present, so a file without them changes nothing. */
+function usageSettings(from) {
+    const fields = ['lockMode', 'exclusiveWhenActive', 'exclusiveScope', 'position', 'depth'];
+    return Object.fromEntries(fields.filter(field => from?.[field] !== undefined && from[field] !== null)
+        .map(field => [field, from[field]]));
+}
+
 /** Current export format version */
 const EXPORT_VERSION = '1.0.0';
 
@@ -334,6 +341,7 @@ export async function exportCollection(collectionId, settings, collectionInfo = 
                 // Prompt context
                 context: collectionMeta.context || '',
                 xmlTag: collectionMeta.xmlTag || '',
+                ...usageSettings(collectionMeta),
             },
 
             // Chunks (text + metadata + vectors)
@@ -447,6 +455,7 @@ export async function exportMultipleCollections(collectionIds, settings) {
                     groups: collectionMeta.groups || [],
                     context: collectionMeta.context || '',
                     xmlTag: collectionMeta.xmlTag || '',
+                    ...usageSettings(collectionMeta),
                 },
                 chunks: chunks,
                 stats: {
@@ -657,6 +666,7 @@ function remapImportedMetadata(metadata, map) {
     const next = { ...metadata };
     if (next.parentHash !== undefined && next.parentHash !== null) next.parentHash = map(next.parentHash);
     if (Array.isArray(next.containedHashes)) next.containedHashes = next.containedHashes.map(map);
+    if (Array.isArray(next.chunkLinks)) next.chunkLinks = next.chunkLinks.map(link => ({ ...link, targetHash: map(link.targetHash) }));
     return next;
 }
 
@@ -900,6 +910,7 @@ async function importCollectionUnlocked(exportData, settings, options = {}) {
                 groups: remapImportedGroups(exportData.settings.groups || [], imported.map),
                 context: exportData.settings.context || '',
                 xmlTag: exportData.settings.xmlTag || '',
+                ...usageSettings(exportData.settings),
             });
         }
 
@@ -1097,6 +1108,7 @@ async function importCollectionSilentUnlocked(exportData, settings, options = {}
             groups: remapImportedGroups(exportData.settings.groups || [], imported.map),
             context: exportData.settings.context || '',
             xmlTag: exportData.settings.xmlTag || '',
+            ...usageSettings(exportData.settings),
         });
     }
 

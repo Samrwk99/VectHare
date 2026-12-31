@@ -81,8 +81,10 @@ import {
   getAnnotatedChunkHashes,
   readInitialVectorizationConfig,
   fillStorageLocators,
+  lastCollectionActivity,
+  verifyPhysicalCollectionExistence,
 } from "../core/collection-metadata.js";
-import { getContext } from "../../../../extensions.js";
+import { getContext, extension_settings } from "../../../../extensions.js";
 import {
   VALID_EMOTIONS,
   VALID_GENERATION_TYPES,
@@ -92,7 +94,10 @@ import { world_names, loadWorldInfo } from "../../../../world-info.js";
 import { icons } from "./icons.js";
 import { openVisualizer } from "./chunk-visualizer.js";
 import { queryCollection } from "../core/core-vector-api.js";
+import { getVectorizingCollection } from "../core/chat-vectorization.js";
+import { getContentBeingWritten } from "../core/content-vectorization.js";
 import { getModelField } from "../core/providers.js";
+import { getNewCollectionSettings, currentOriginChat } from "../core/collection-defaults.js";
 import {
   exportCollection,
   importCollectionFromFile,
@@ -186,6 +191,10 @@ function getChatChunkSourceIndex(item, fallback) {
  */
 export function initializeDatabaseBrowser(settings) {
   browserState.settings = settings;
+  if (!listeningForChanges) {
+    listeningForChanges = true;
+    window.addEventListener("vecthare:database-changed", (event) => noteDatabaseChange(event.detail?.collectionId));
+  }
   vhLog("VectHare Database Browser: Initialized");
 }
 
@@ -199,6 +208,9 @@ export async function openDatabaseBrowser() {
   }
 
   browserState.isOpen = true;
+  // Looked at every second, so that a switch, rename or closed chat always shows.
+  clearInterval(openChatTimer);
+  openChatTimer = setInterval(markOpenChat, 1000);
 
   // Refresh plugin availability whenever the Database Browser opens.
   browserState.pluginAvailable = await checkPluginAvailable(true);
@@ -211,12 +223,13 @@ export async function openDatabaseBrowser() {
   // Show/hide plugin warning banner
   updatePluginWarningBanner();
 
-  // Load collections (fast: what is already known)
-  await refreshCollections();
-
-  // Show modal
+  // Shown at once ("Loading collections...", or the last list): with many
+  // collections or a slow server nothing seemed to happen for seconds.
   $("#vecthare_database_browser_modal").fadeIn(200);
   vhLog("VectHare Database Browser: Opened");
+
+  // Load collections (fast: what is already known)
+  await refreshCollections();
 
   // Then the same read-only refresh as Resync, in the background: re-read
   // VectHare's metadata file, drop the cached server listing, re-check every
@@ -243,6 +256,7 @@ function updatePluginWarningBanner() {
 export function closeDatabaseBrowser() {
   $("#vecthare_database_browser_modal").fadeOut(200);
   browserState.isOpen = false;
+  clearInterval(openChatTimer);
   // Reset event bound flags for clean rebind on next open
   resetEventFlags();
   vhLog("VectHare Database Browser: Closed");
@@ -1074,10 +1088,21 @@ function renderStorageReport() {
  * folder the Browser discovered).
  */
 async function listCollectionChunksForBrowser(collection, collectionSettings, requestBody) {
+  // VH-156: all of them. Only the first 1,000 used to be shown, without a word.
+  const items = [];
+  for (;;) {
+    const page = await listChunkPage(collection, collectionSettings, { ...requestBody, offset: items.length });
+    const found = page.items || [];
+    items.push(...found);
+    if (found.length < requestBody.limit || items.length >= Number(page.total)) return { ...page, items };
+  }
+}
+
+async function listChunkPage(collection, collectionSettings, requestBody) {
   if (["qdrant", "milvus"].includes(collection.backend)) {
     const { getBackend } = await import("../backends/backend-manager.js");
     const adapter = await getBackend(collectionSettings);
-    return await adapter.listChunks(collection.id, collectionSettings, { offset: 0, limit: requestBody.limit });
+    return await adapter.listChunks(collection.id, collectionSettings, { offset: requestBody.offset, limit: requestBody.limit });
   }
   const response = await fetch("/api/plugins/similharity/chunks/list", {
     method: "POST",
@@ -1125,6 +1150,7 @@ async function refreshCollectionsNow(options = {}) {
     options.onPhase?.("Discovering collections…");
     browserState.collections = await loadAllCollections(browserState.settings, true,
         { readOnly: true, onProgress: options.onProgress });
+    sortNewestFirst();
 
     // Phase 2: refreshing the Browser no longer deletes "orphaned" metadata.
     // A backend error or an incomplete listing must never be read as absence,
@@ -1146,6 +1172,66 @@ async function refreshCollectionsNow(options = {}) {
             </div>
         `);
   }
+}
+
+const collectionBeingFilled = () => getVectorizingCollection() ?? getContentBeingWritten();
+
+/** VH-152: what was created, changed or used last comes first; unknown ones last. */
+function sortNewestFirst() {
+  const latest = new Map(browserState.collections.map((c) => [c, lastCollectionActivity(c.id)]));
+  browserState.collections.sort((a, b) => latest.get(b) - latest.get(a) ||
+    String(a.name).localeCompare(String(b.name)));
+}
+
+// VH-152: while the Browser is open, a collection that gets chunks (a running
+// Vectorize saves every few seconds) shows up and counts up by itself.
+const LIVE_REFRESH_MS = 2500;
+const changedWhileOpen = new Set();
+let liveRefreshTimer = null;
+let openChatTimer = null;
+let listeningForChanges = false;
+let shownVectorizing = null; // the collection the list marks as being filled
+
+function noteDatabaseChange(collectionId) {
+  if (!browserState.isOpen) return;
+  if (collectionId) changedWhileOpen.add(parseRegistryKey(collectionId).collectionId || collectionId);
+  liveRefreshTimer ??= setTimeout(() => {
+    liveRefreshTimer = null;
+    refreshChain = refreshChain.then(refreshChangedCollections).catch((error) =>
+      console.debug("VectHare: Database Browser live update failed:", error.message));
+  }, LIVE_REFRESH_MS);
+}
+
+/** Looks again only at the collections that changed. */
+async function refreshChangedCollections() {
+  if (!browserState.isOpen) return;
+  // The run that was filling a collection ended: show how it stands now.
+  const vectorizing = collectionBeingFilled();
+  if (shownVectorizing && shownVectorizing !== vectorizing) changedWhileOpen.add(shownVectorizing);
+  if (!changedWhileOpen.size) return shownVectorizing ? noteDatabaseChange(null) : undefined;
+  const list = $("#vecthare_collections_list");
+  // Do not pull the list away from under an open menu.
+  if (list.find(".vecthare-export-dropdown.expanded").length) return noteDatabaseChange(null);
+  const ids = [...changedWhileOpen];
+  changedWhileOpen.clear();
+  for (const id of ids) {
+    const known = browserState.collections.find((c) => c.id === id);
+    const now = known?.presence === "present"
+      ? await verifyPhysicalCollectionExistence(id, browserState.settings,
+        { backend: known.backend, source: known.source, model: known.model })
+      : null;
+    if (now?.existence === "present" && now.countTrusted === true && Number.isSafeInteger(now.count)) {
+      known.chunkCount = now.count;
+      continue;
+    }
+    // New in the list, gone, or not shown properly yet.
+    const rows = await loadAllCollections(browserState.settings, false, { readOnly: true, only: [id] });
+    browserState.collections = [...browserState.collections.filter((c) => c.id !== id), ...rows];
+  }
+  sortNewestFirst();
+  const scrollers = [list, list.parent()].map((el) => [el, el.scrollTop()]);
+  renderCollections();
+  for (const [el, top] of scrollers) if (top) el.scrollTop(top);
 }
 
 /**
@@ -1174,6 +1260,9 @@ function applyBulkFilter(collections) {
  */
 function renderCollections() {
   const container = $("#vecthare_collections_list");
+  const running = collectionBeingFilled();
+  shownVectorizing = browserState.collections.some((c) => c.id === running) ? running : null;
+  if (shownVectorizing) noteDatabaseChange(null); // look again when the run may have ended
   // N2: "Empty deleted" only when deleted chats' collections are kept.
   try {
     const deletedCount = listDeletedChatCollections().length;
@@ -1261,7 +1350,23 @@ function renderCollections() {
  * @param {object} collection Collection data
  * @returns {string} Card HTML
  */
+/** Whether a collection holds the chat that is open in this tab right now. */
+function isMadeFromOpenChat(collectionId) {
+  const made = getBoundChatDetails(collectionId);
+  const open = made && currentOriginChat();
+  return Boolean(open) && made.chat === open.chat && made.owner?.type === open.owner.type && made.owner?.id === open.owner.id;
+}
+
+/** Shows the "Current chat" tag on the right card without drawing the list again. */
+function markOpenChat() {
+  $("#vecthare_collections_list .vecthare-badge-current-chat").each(function () {
+    $(this).toggle(isMadeFromOpenChat($(this).attr("data-collection-id")));
+  });
+}
+
 function renderCollectionCard(collection) {
+  // VH-152: the collection a run is writing right now.
+  const vectorizing = collectionBeingFilled() === collection.id;
   // Map collection types to icon functions
   const typeIconMap = {
     chat: icons.messageSquare,
@@ -1307,7 +1412,7 @@ function renderCollectionCard(collection) {
     : "";
 
   // VH-149: a document or lorebook whose vectorization did not reach its end.
-  const unfinishedBadge = getCollectionMeta(collection.id)?.incompleteRun
+  const unfinishedBadge = !vectorizing && getCollectionMeta(collection.id)?.incompleteRun
     ? '<span class="vecthare-badge vecthare-badge-muted" title="Only a part of this content is stored: its vectorization has not finished (it is still running, or it was interrupted). If nothing is running, delete this collection and vectorize the content again.">Not finished</span>'
     : "";
 
@@ -1333,8 +1438,9 @@ function renderCollectionCard(collection) {
       "ownership-unverified":
         '<span class="vecthare-badge vecthare-badge-muted" title="A record exists, but nothing establishes it as VectHare\'s own, or its binding is ambiguous. Destructive actions are withheld.">Ownership Unverified</span>',
       "not-vecthare": '<span class="vecthare-badge vecthare-badge-muted" title="This collection is not VectHare\'s: it carries no VectHare marker, VectHare recorded no vectorization configuration for it and no chat is bound to it. It was most likely created by SillyTavern itself or another extension. VectHare lists it for information and will not modify or delete it.">Not VectHare-Owned</span>',
+      vectorizing: '<span class="vecthare-badge vecthare-badge-success" title="VectHare is storing this right now. The count follows what is saved.">Vectorizing…</span>',
       "st-builtin": `<span class="vecthare-badge vecthare-badge-muted" title="This is one of SillyTavern's own vector collections (${escapeHtml(stBuiltInLabel(collection.metadataRecord?.sillyTavernBuiltIn))}), made by SillyTavern's built-in Vector Storage. VectHare lists it for information and will not change it on its own.">SillyTavern Built-in Vectors</span>`,
-    }[notVectHare && presence === "ownership-unverified"
+    }[vectorizing ? "vectorizing" : notVectHare && presence === "ownership-unverified"
       ? (collection.metadataRecord?.sillyTavernBuiltIn ? "st-builtin" : "not-vecthare") : presence] || "";
 
   // Which actions this state may offer. A record is never treated as a real
@@ -1342,7 +1448,8 @@ function renderCollectionCard(collection) {
   const physicallyPresent = ["present", "empty", "count-unverified"].includes(presence);
   // Only a confirmed absence with a validated VectHare metadata record is
   // metadata-only; an invalid or unowned record is visible but acts on nothing.
-  const metadataOnly = presence === "metadata-only";
+  // (Not while it is being filled: its first chunks are on their way.)
+  const metadataOnly = presence === "metadata-only" && !vectorizing;
   // An unowned record whose collection is CONFIRMED ABSENT can still have
   // VectHare's own local record removed: that touches no vectors and no other
   // extension's data, so ownership is not what is at stake - confirmed absence
@@ -1350,7 +1457,7 @@ function renderCollectionCard(collection) {
   // Delete Metadata also clears an unreadable or stale VectHare entry once the
   // collection is confirmed absent - otherwise such a row can be neither
   // regenerated (nothing to rebuild from) nor removed, and sits there forever.
-  const localRecordOnly =
+  const localRecordOnly = !vectorizing &&
     (presence === "ownership-unverified" || presence === "invalid-metadata") &&
     collection.existence === "absent";
   const blocked = ["unverified", "ownership-unverified", "invalid-metadata"].includes(presence);
@@ -1445,6 +1552,7 @@ function renderCollectionCard(collection) {
                     ${typeIcon} ${escapeHtml(collection.name)}
                 </span>
                 <div class="vecthare-collection-badges">
+                    <span class="vecthare-badge vecthare-badge-current-chat" data-collection-id="${escapeHtml(collection.id)}" title="This collection was made from the chat that is open right now."${isMadeFromOpenChat(collection.id) ? "" : ' style="display: none;"'}>Current chat</span>
                     ${deletedBadge}
                     ${legacyBadge}
                     ${unfinishedBadge}
@@ -1465,7 +1573,9 @@ function renderCollectionCard(collection) {
                 <span>ID: ${escapeHtml(collection.id)}</span>
             </div>
             ${
-              collection.presenceDetail && presence !== "present"
+              vectorizing && collection.existence === "absent"
+                ? `<div class="vecthare-collection-meta"><small>The first chunks are being embedded; nothing is saved yet.</small></div>`
+                : collection.presenceDetail && presence !== "present" && !vectorizing
                 ? `<div class="vecthare-collection-meta"><small>${escapeHtml(collection.presenceDetail)}</small></div>`
                 : ""
             }
@@ -2016,7 +2126,9 @@ async function openMetadataDialog(collection) {
     ${report.collectionPath ? row("Collection folder", report.collectionPath) : ""}
     <p><strong>Not stored metadata - read from the backend this session</strong></p>
     ${row("Destination checked", checked)}
-    ${row("Destination came from", report.destinationOrigin === "registry-key"
+    ${row("Destination came from", report.destinationOrigin === "first-run"
+      ? "the settings its first vectorization started with"
+      : report.destinationOrigin === "registry-key"
       ? "VectHare's registry key (stored)"
       : report.destinationOrigin === "backend-query"
         ? "a backend query (not stored metadata)"
@@ -2524,7 +2636,7 @@ function bindCollectionCardEvents() {
           collectionId: collection.id,
           source: collection.source || "transformers",
           model: collection.model || "",
-          limit: 1000, // Get first 1000 chunks
+          limit: 1000, // per request; every chunk is read
         };
 
         vhLog("VectHare DB Browser: Requesting chunks with:", requestBody);
@@ -2541,7 +2653,7 @@ function bindCollectionCardEvents() {
         // Format chunks for visualizer
         const chunks = results.map((item, idx) => ({
           hash: item.hash,
-          index: collection.type === "chat" ? getChatChunkSourceIndex(item, idx) : item.index ?? idx,
+          index: collection.type === "chat" ? getChatChunkSourceIndex(item, idx) : item.metadata?.chunkIndex ?? item.index ?? idx,
           text: item.text || item.metadata?.text || "No text available",
           score: 1.0,
           similarity: 1.0,
@@ -2554,7 +2666,7 @@ function bindCollectionCardEvents() {
         // Pass collection-specific settings so visualizer uses correct backend for edits/deletes
         // Include collection type so visualizer knows if this is a chat (for Scenes tab)
         openVisualizer(
-          { chunks, collectionType: collection.type },
+          { chunks, collectionType: collection.type, collectionName: collection.name },
           collection.id,
           collectionSettings,
         );
@@ -3120,6 +3232,23 @@ let activationEditorState = {
 };
 
 /**
+ * VH-153: the same window for collections that do not exist yet. What is chosen
+ * is given to every collection when it is created; existing ones are untouched.
+ * @param {(chosen: object) => void} onSave
+ */
+export function openNewCollectionSettings(onSave) {
+  const { chatPolicy, ...rest } = getNewCollectionSettings();
+  activationEditorState = { ...rest, forNewCollections: true, onSave, collectionId: null, collectionName: "",
+    chatPolicy: { mode: chatPolicy } };
+  // The box shows what will happen once weighting is switched on.
+  const saved = extension_settings.vecthare?.new_collection_settings;
+  activationEditorState.temporalDecay.sceneAware = saved?.temporalDecay?.sceneAware !== false;
+  if ($("#vecthare_activation_editor_modal").length === 0) createActivationEditorModal();
+  renderActivationEditor();
+  $("#vecthare_activation_editor_modal").fadeIn(200);
+}
+
+/**
  * Opens the collection settings editor
  * @param {string} collectionId Collection ID
  * @param {string} collectionName Display name
@@ -3196,7 +3325,7 @@ function createActivationEditorModal() {
         <div id="vecthare_activation_editor_modal" class="vecthare-modal">
             <div class="vecthare-activation-editor">
                 <div class="vecthare-modal-header">
-                                    <h3>⚙️ Collection Settings</h3>
+                                    <h3 id="vecthare_activation_title">⚙️ Collection Settings</h3>
                                     <div style="display:flex; gap:8px; align-items:center;">
                                         <button id="vecthare_activation_lock_collection" class="vecthare-btn-sm" title="Lock this collection to the current chat">🔒 Lock to Chat</button>
                                         <button class="vecthare-btn-icon" id="vecthare_activation_close">✕</button>
@@ -3205,7 +3334,7 @@ function createActivationEditorModal() {
 
                 <div class="vecthare-activation-body">
                     <div class="vecthare-activation-collection-name">
-                        Collection: <strong id="vecthare_activation_collection_name"></strong>
+                        <span id="vecthare_activation_name_label">Collection:</span> <strong id="vecthare_activation_collection_name"></strong>
                     </div>
 
                     <!-- Always Active Toggle -->
@@ -3215,6 +3344,20 @@ function createActivationEditorModal() {
                             <strong>∞ Always Active</strong>
                         </label>
                         <small>When enabled, this collection always queries (ignores triggers and conditions)</small>
+                    </div>
+
+                    <div class="vecthare-activation-section vecthare-new-collection-only">
+                        <strong>🔐 Lock New Collections</strong>
+                        <label class="vecthare-checkbox-label">
+                            <input type="checkbox" id="vecthare_new_lock_chat">
+                            To the chat they were created from
+                        </label>
+                        <small>For lorebooks and documents: used in that chat. A chat's own memories are used there anyway.</small>
+                        <label class="vecthare-checkbox-label" style="margin-top: 8px;">
+                            <input type="checkbox" id="vecthare_new_lock_character">
+                            To the character of that chat
+                        </label>
+                        <small>Used in all your chats with that character. Does nothing in group chats.</small>
                     </div>
 
                     <div class="vecthare-activation-section vecthare-lock-mode-section">
@@ -3227,12 +3370,14 @@ function createActivationEditorModal() {
                     </div>
 
                     <div class="vecthare-activation-section vecthare-chat-policy-section">
+                        <div class="vecthare-existing-collection-only">
                         <label class="vecthare-checkbox-label">
                             <input type="checkbox" id="vecthare_force_current_chat">
                             <strong>📌 Force in Current Chat</strong>
                         </label>
                         <small>Queries this collection in the current chat without needing triggers or Always Active. Disabled collections still stay disabled.</small>
-                        <label for="vecthare_chat_collection_policy" style="margin-top: 8px; display:block;">Current chat collection policy:</label>
+                        </div>
+                        <label for="vecthare_chat_collection_policy" id="vecthare_chat_policy_label" style="margin-top: 8px; display:block;">Current chat collection policy:</label>
                         <select id="vecthare_chat_collection_policy" class="text_pole">
                             <option value="normal">Normal smart activation</option>
                             <option value="prefer_selected">Prefer forced/selected collections</option>
@@ -3474,7 +3619,7 @@ function createActivationEditorModal() {
                         <strong>Activation Priority:</strong>
                         <ol>
                             <li><strong>Always Active</strong> → Collection always queries</li>
-                            <li><strong>Force in Current Chat</strong> → Queries in this chat without triggers</li>
+                            <li class="vecthare-existing-collection-only"><strong>Force in Current Chat</strong> → Queries in this chat without triggers</li>
                             <li><strong>Strict Locks</strong> → Can restrict collection to locked chats/characters only</li>
                             <li><strong>Triggers</strong> → Match keywords in recent messages</li>
                             <li><strong>Advanced Conditions</strong> → Evaluated if triggers empty/don't match</li>
@@ -3605,6 +3750,7 @@ function bindActivationEditorEvents() {
   // Refresh lock button when chat changes
   eventSource.on(event_types.CHAT_CHANGED, () => {
     refreshActivationLockButton();
+    markOpenChat();
   });
 
   // Injection position toggle shows/hides depth row
@@ -3628,7 +3774,18 @@ function bindActivationEditorEvents() {
 function renderActivationEditor() {
   const state = activationEditorState;
 
+  const forNew = state.forNewCollections === true;
+  $("#vecthare_activation_title").text(forNew ? "⚙️ Default Collection Settings" : "⚙️ Collection Settings");
+  $("#vecthare_activation_name_label").text(forNew
+    ? "Given to every new collection when it is created. Existing collections keep their own settings." : "Collection:");
   $("#vecthare_activation_collection_name").text(state.collectionName);
+  $("#vecthare_activation_lock_collection").toggle(!forNew);
+  $(".vecthare-new-collection-only").toggle(forNew);
+  $(".vecthare-existing-collection-only").toggle(!forNew);
+  $("#vecthare_new_lock_chat").prop("checked", state.lockToChat === true);
+  $("#vecthare_new_lock_character").prop("checked", state.lockToCharacter === true);
+  $("#vecthare_chat_policy_label").text(forNew
+    ? "Collection policy for new chats (set when a chat's own collection is created):" : "Current chat collection policy:");
   $("#vecthare_always_active").prop("checked", state.alwaysActive);
   $("#vecthare_lock_mode").val(state.lockMode || "prefer");
   $("#vecthare_force_current_chat").prop("checked", state.selectedForCurrentChat || false);
@@ -3754,6 +3911,12 @@ function refreshActivationLockButton() {
   }
 }
 
+/** A number from a field, or the fallback when it holds none (0 is a number). */
+function numberOr(value, fallback) {
+  const n = parseFloat(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 /**
  * Saves collection settings (activation + triggers + conditions + decay)
  */
@@ -3774,7 +3937,7 @@ function saveActivation() {
     mode: $('input[name="vecthare_decay_mode"]:checked').val() || "exponential",
     halfLife: parseInt($("#vecthare_decay_halflife").val()) || 50,
     linearRate: parseFloat($("#vecthare_decay_rate").val()) || 0.01,
-    minRelevance: parseFloat($("#vecthare_decay_min").val()) || 0.3,
+    minRelevance: numberOr($("#vecthare_decay_min").val(), 0.3), // 0 is allowed
     maxBoost: parseFloat($("#vecthare_decay_max_boost").val()) || 1.2,
     sceneAware: $("#vecthare_decay_scene_aware").prop("checked"),
   };
@@ -3789,11 +3952,10 @@ function saveActivation() {
   const position = positionRaw === "" ? null : parseInt(positionRaw);
   const depth =
     position === 1
-      ? parseInt($("#vecthare_collection_depth").val()) || 2
+      ? numberOr($("#vecthare_collection_depth").val(), 2) // 0 = after the last message
       : null;
 
-  // Update metadata (all in one call)
-  setCollectionMeta(state.collectionId, {
+  const chosen = {
     alwaysActive: $("#vecthare_always_active").prop("checked"),
     lockMode: $("#vecthare_lock_mode").val() || "prefer",
     exclusiveWhenActive: $("#vecthare_exclusive_when_active").prop("checked"),
@@ -3807,14 +3969,25 @@ function saveActivation() {
     xmlTag: xmlTag,
     position: position,
     depth: depth,
-  });
-
-  // Save conditions
+  };
   const conditions = {
     enabled: $("#vecthare_conditions_enabled").prop("checked"),
     logic: $("#vecthare_conditions_logic").val(),
     rules: state.conditions.rules || [],
   };
+
+  if (state.forNewCollections) {
+    state.onSave?.({ ...chosen, conditions,
+      lockToChat: $("#vecthare_new_lock_chat").prop("checked"),
+      lockToCharacter: $("#vecthare_new_lock_character").prop("checked"),
+      chatPolicy: $("#vecthare_chat_collection_policy").val() || "normal" });
+    closeActivationEditor();
+    toastr.success("Default Collection Settings saved", "VectHare");
+    return;
+  }
+
+  // Update metadata
+  setCollectionMeta(state.collectionId, chosen);
   setCollectionConditions(state.collectionId, conditions);
 
   const currentChatId = getCurrentChatId();
@@ -3957,7 +4130,7 @@ function renderConditionSettings(rule, index) {
                        data-field="count" data-rule-index="${index}">
                 <select data-field="operator" data-rule-index="${index}">
                     <option value="eq" ${settings.operator === "eq" ? "selected" : ""}>Exactly</option>
-                    <option value="gte" ${settings.operator === "gte" ? "selected" : ""}>At least</option>
+                    <option value="gte" ${(settings.operator || "gte") === "gte" ? "selected" : ""}>At least</option>
                     <option value="lte" ${settings.operator === "lte" ? "selected" : ""}>At most</option>
                 </select>
             `;
@@ -4052,7 +4225,7 @@ function renderConditionSettings(rule, index) {
     case "randomChance":
       return `
                 <input type="number" placeholder="Probability %" min="0" max="100"
-                       value="${escapeHtml(settings.probability || 50)}"
+                       value="${escapeHtml(settings.probability ?? 50)}"
                        data-field="probability" data-rule-index="${index}">
                 <span>%</span>
             `;
@@ -4565,7 +4738,7 @@ async function performSearch() {
   }
 
   const topK = parseInt($("#vecthare_search_topk").val()) || 5;
-  const threshold = parseFloat($("#vecthare_search_threshold").val()) || 0.3;
+  const threshold = numberOr($("#vecthare_search_threshold").val(), 0.3);
   const enabledOnly = $("#vecthare_search_enabled_only").is(":checked");
 
   // Get collection IDs to search
@@ -4782,7 +4955,7 @@ function renderSearchResults(results, query, originalResults = null) {
             collectionId: collection.id,
             source: collection.source || "transformers",
             model: collection.model || "",
-            limit: 1000, // Get first 1000 chunks
+            limit: 1000, // per request; every chunk is read
         });
         const results = data.items || [];
 
@@ -4794,7 +4967,7 @@ function renderSearchResults(results, query, originalResults = null) {
         // Format chunks for visualizer
         const chunks = results.map((item, idx) => ({
           hash: item.hash,
-          index: collection.type === "chat" ? getChatChunkSourceIndex(item, idx) : item.index ?? idx,
+          index: collection.type === "chat" ? getChatChunkSourceIndex(item, idx) : item.metadata?.chunkIndex ?? item.index ?? idx,
           text: item.text || item.metadata?.text || "No text available",
           score: 1.0,
           similarity: 1.0,
@@ -4807,7 +4980,7 @@ function renderSearchResults(results, query, originalResults = null) {
         // Pass collection-specific settings so visualizer uses correct backend for edits/deletes
         // Include collection type so visualizer knows if this is a chat (for Scenes tab)
         openVisualizer(
-          { chunks, collectionType: collection.type },
+          { chunks, collectionType: collection.type, collectionName: collection.name },
           collection.id,
           collectionSettings,
         );

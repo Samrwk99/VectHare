@@ -358,6 +358,10 @@ export class QdrantBackend extends VectorBackend {
                 ...v2Field(batchIndex === 0 ? storage : storageOf(strippedCollectionId, settings)),
             }, control && { ...control,
                 initialConfig: batchIndex === 0 ? control.initialConfig : null,
+                onSave: count => control.onSave?.(count),
+                // Known from the first save on, so everything that reads the collection
+                // meanwhile (a recall, the Database Browser) looks in the right store.
+                onStorage: where => { if (storage.v2) void recordInsertLocation(strippedCollectionId, where); },
                 onProgress: (saved, _total, embedded) => control.onProgress?.(stored.length + saved, items.length, stored.length + embedded) });
 
             if (!response.ok) {

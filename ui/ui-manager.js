@@ -19,14 +19,14 @@ import { extension_settings, openThirdPartyExtensionMenu } from '../../../../ext
 import { writeSecret, SECRET_KEYS, secret_state, readSecretState } from '../../../../secrets.js';
 import { getWebLlmProvider as getSharedWebLlmProvider } from '../providers/webllm.js';
 import { openVisualizer } from './chunk-visualizer.js';
-import { openDatabaseBrowser } from './database-browser.js';
+import { openDatabaseBrowser, openNewCollectionSettings } from './database-browser.js';
 import { openContentVectorizer } from './content-vectorizer.js';
 import { openSearchDebugModal, getLastSearchDebug } from './search-debug.js';
 import { openTextCleaningManager } from './text-cleaning-manager.js';
 import { resetBackendHealth } from '../backends/backend-manager.js';
 import { getHealthIndicatorHtml, getHealthModalHtml, initializeHealthDashboard, checkBackendHealth } from './health-dashboard.js';
 import { getChatCollectionId } from '../core/chat-vectorization.js';
-import { isCollectionEnabled, isCollectionAutoSyncEnabled } from '../core/collection-metadata.js';
+import { isCollectionEnabled, isCollectionAutoSyncEnabled, keepDecayOfExistingCollections } from '../core/collection-metadata.js';
 import { getProviderSpecificParams } from '../backends/provider-params.js';
 import { describeContextLine } from '../core/context-line.js';
 import { getNewCollectionDefaults, clampBatchSize, clampKeywordWeight, getDefaultCleaningPreset } from '../core/collection-defaults.js';
@@ -754,12 +754,17 @@ export function renderSettings(containerId, settings, callbacks) {
                                 </span>
                                 New Collection Defaults
                             </h3>
-                            <p class="vecthare-card-subtitle">Starting settings when you vectorize something new. You can change them each time; existing collections keep their own.</p>
+                            <p class="vecthare-card-subtitle">What new collections start with. Existing collections keep their own settings.</p>
                         </div>
                         <div class="vecthare-card-body">
                             <button id="vecthare_open_collection_defaults" class="menu_button" style="width: 100%;">
-                                <i class="fa-solid fa-sliders"></i> Edit New Collection Defaults
+                                <i class="fa-solid fa-sliders"></i> Default Vectorizing Settings
                             </button>
+                            <small class="vecthare_hint">How text is stored: chunking, cleaning, keywords.</small>
+                            <button id="vecthare_open_new_collection_settings" class="menu_button" style="width: 100%; margin-top: 10px;">
+                                <i class="fa-solid fa-gear"></i> Default Collection Settings
+                            </button>
+                            <small class="vecthare_hint">When and how it is used: locks, activation, temporal weighting, prompt context.</small>
 
                         </div>
                     </div>
@@ -1675,8 +1680,8 @@ function describeOriginalCleaning(config) {
 }
 
 /**
- * New Collection Defaults window: chat chunking, text cleaning, keyword
- * extraction and temporal weighting for collections created from now on.
+ * Default Vectorizing Settings window: chat chunking, text cleaning and keyword
+ * extraction for collections created from now on.
  * Each change is saved at once.
  */
 export function openCollectionDefaults(settings) {
@@ -1686,13 +1691,13 @@ export function openCollectionDefaults(settings) {
             <div class="vecthare-modal-overlay"></div>
             <div class="vecthare-modal-content vecthare-collection-defaults-content">
                 <div class="vecthare-modal-header">
-                    <h3><i class="fa-solid fa-sliders"></i> New Collection Defaults</h3>
+                    <h3><i class="fa-solid fa-sliders"></i> Default Vectorizing Settings</h3>
                     <button class="vecthare-modal-close" id="vecthare_collection_defaults_close" title="Close">
                         <i class="fa-solid fa-times"></i>
                     </button>
                 </div>
                 <div class="vecthare-collection-defaults-body">
-                    <p class="vecthare_hint" style="margin-top: 0;">Starting settings when you vectorize something new. You can change them each time; existing collections keep their own.</p>
+                    <p class="vecthare_hint" style="margin-top: 0;">How the text of new collections is split and stored. You can change this each time you vectorize; existing collections keep their own.</p>
 
                             <label for="vecthare_default_chunking"><small>Chunking Strategy (chats)</small></label>
                             <select id="vecthare_default_chunking" class="vecthare-select">
@@ -1743,26 +1748,6 @@ export function openCollectionDefaults(settings) {
                             </div>
                             <small class="vecthare_hint">Keywords found in each chunk help matching searches. Weight sets how much (not used for chats).</small>
 
-                            <div style="display: flex; align-items: center; gap: 8px; margin: 12px 0;">
-                                <input type="checkbox" id="vecthare_default_decay_enabled" />
-                                <label for="vecthare_default_decay_enabled" style="margin: 0;">
-                                    <small>Temporal Weighting</small>
-                                </label>
-                            </div>
-
-                            <div id="vecthare_default_decay_type_section" class="vecthare-subsection-disabled">
-                                <div style="display: flex; gap: 12px; margin-bottom: 4px;">
-                                    <label style="display: flex; align-items: center; gap: 4px; margin: 0;">
-                                        <input type="radio" name="vecthare_default_decay_type" value="decay" />
-                                        <small>Decay (favor recent)</small>
-                                    </label>
-                                    <label style="display: flex; align-items: center; gap: 4px; margin: 0;">
-                                        <input type="radio" name="vecthare_default_decay_type" value="nostalgia" />
-                                        <small>Nostalgia (favor old)</small>
-                                    </label>
-                                </div>
-                            </div>
-                            <small class="vecthare_hint">For chats: newer (or older) memories score higher.</small>
                 </div>
                 <div class="vecthare-modal-footer">
                     <button class="vecthare-btn-primary" id="vecthare_collection_defaults_done">Done</button>
@@ -1788,43 +1773,7 @@ export function openCollectionDefaults(settings) {
     $('#vecthare_collection_defaults_close, #vecthare_collection_defaults_done').on('click', (e) => { e.preventDefault(); close(); });
     modal.find('.vecthare-modal-overlay').on('click', close);
 
-    // Global temporal weighting defaults
-    const updateDecayTypeSection = (enabled) => {
-        const $section = $('#vecthare_default_decay_type_section');
-        const $radios = $section.find('input[type="radio"]');
-
-        if (enabled) {
-            $section.removeClass('vecthare-subsection-disabled');
-            $radios.prop('disabled', false);
-            // Select the saved type (or default to 'decay') when enabling
-            const savedType = settings.default_decay_type || 'decay';
-            $(`input[name="vecthare_default_decay_type"][value="${savedType}"]`).prop('checked', true);
-        } else {
-            $section.addClass('vecthare-subsection-disabled');
-            $radios.prop('disabled', true).prop('checked', false);
-        }
-    };
-
-    $('#vecthare_default_decay_enabled')
-        .prop('checked', settings.default_decay_enabled || false)
-        .on('change', function() {
-            const enabled = $(this).prop('checked');
-            settings.default_decay_enabled = enabled;
-            updateDecayTypeSection(enabled);
-            applySettingsSnapshot(settings);
-            saveSettingsDebounced();
-        });
-
-    // Initialize the section state
-    updateDecayTypeSection(settings.default_decay_enabled || false);
-
-    $('input[name="vecthare_default_decay_type"]').on('change', function() {
-        settings.default_decay_type = $(this).val();
-        applySettingsSnapshot(settings);
-        saveSettingsDebounced();
-    });
-
-    // New Collection Defaults: chat chunking, text cleaning, keywords
+    // Chat chunking, text cleaning, keywords
     const saveDefaults = () => { applySettingsSnapshot(settings); saveSettingsDebounced(); };
     const showChunkingRows = (strategy) => {
         $('#vecthare_default_turn_order_row').toggle(strategy === 'conversation_turns');
@@ -3036,6 +2985,17 @@ function bindSettingsEvents(settings, callbacks) {
         event.preventDefault();
         openCollectionDefaults(settings);
     });
+    $('#vecthare_open_new_collection_settings').on('click', (event) => {
+        event.preventDefault();
+        openNewCollectionSettings(({ temporalDecay, ...chosen }) => {
+            keepDecayOfExistingCollections();
+            settings.new_collection_settings = { ...chosen, temporalDecay };
+            settings.default_decay_enabled = temporalDecay.enabled;
+            settings.default_decay_type = temporalDecay.type;
+            applySettingsSnapshot(settings);
+            saveSettingsDebounced();
+        });
+    });
 
     // Provider-specific settings
 
@@ -3706,8 +3666,8 @@ ${isFiltered ? `🔍 Filter: ${filterNames[filter]} (${filteredCount} of ${total
   Backend:           ${backend}${backend === 'qdrant' ? ` (${qdrantMode})` : ''}
   Embedding Source:  ${source}
   Model:             ${model}${providerUrl !== 'n/a' ? `\n  Provider URL:      ${providerUrl}` : ''}${qdrantUrl ? `\n  Qdrant URL:        ${qdrantUrl}` : ''}
-  Score Threshold:   ${settings.score_threshold || 0.5}
-  Query Depth:       ${settings.query || 3}
+  Score Threshold:   ${settings.score_threshold ?? 0.25}
+  Query Depth:       ${settings.query || 2}
   This Chat:         ${chatReportLine}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

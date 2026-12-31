@@ -28,6 +28,8 @@ import {
     applyKeywordBoost,
     getOverfetchAmount,
     applyKeywordBoosts,
+    byBoostedScore,
+    uncappedScore,
 } from '../core/keyword-boost.js';
 
 // ============================================================================
@@ -1046,6 +1048,24 @@ describe('Integration: Keyword extraction to boost pipeline', () => {
 
 
 describe('Adaptive keyword boost confidence', () => {
+    it('orders matches that all reach the highest score by how good they are (VH-154)', () => {
+        const kw = words => words.map(text => ({ text, weight: 1.5 }));
+        const boosted = applyKeywordBoost([
+            { hash: 1, score: 0.7, keywords: kw(['harbour', 'bell', 'red']) },
+            { hash: 2, score: 0.9, keywords: kw(['harbour', 'bell', 'red', 'boat']) },
+            { hash: 3, score: 0.8, keywords: kw(['harbour', 'bell', 'red', 'boat']) },
+        ], 'harbour bell red boat');
+        expect(boosted.map(r => r.score)).toEqual([1, 1, 1]);
+        expect(boosted.map(r => r.hash)).toEqual([2, 3, 1]);
+    });
+
+    it('a chunk raised to 100% by a keyword goes before higher vector scores, and keeps its real rank among those (VH-161)', () => {
+        const raise = c => ({ ...c, uncappedScore: uncappedScore(c), originalScore: c.score, score: 1 });
+        const list = [{ hash: 1, score: 0.9 }, raise({ hash: 2, score: 0.3, originalScore: 0.2, keywordBoost: 1.5 }),
+            { hash: 3, score: 0.8 }, raise({ hash: 4, score: 0.6 })];
+        expect(list.sort(byBoostedScore).map(c => c.hash)).toEqual([4, 2, 1, 3]);
+    });
+
     it('should apply higher confidence for stronger overlap', () => {
         const results = [{ text: 'Story', score: 0.5, keywords: ['dragon', 'fire', 'castle'] }];
         const weak = applyKeywordBoost(results, 'dragon')[0];

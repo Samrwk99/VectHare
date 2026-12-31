@@ -195,7 +195,7 @@ export async function checkChatVectors(settings) {
             return {
                 name: 'Chat Vectors',
                 status: 'warning',
-                message: 'Could not get collection ID'
+                message: 'This chat has not been vectorized yet'
             };
         }
         const hashes = await savedHashesFor(collectionId, settings);
@@ -269,7 +269,7 @@ export async function checkTemporallyBlindChunks(settings) {
             return {
                 name: 'Temporally Blind Chunks',
                 status: 'warning',
-                message: 'Could not get collection ID',
+                message: 'This chat has not been vectorized yet',
                 category: 'configuration'
             };
         }
@@ -355,6 +355,16 @@ export function checkCollectionIdFormat() {
     const integrity = chat_metadata?.integrity;
     const uuid = getChatUUID();
     const collectionId = getChatCollectionId();
+
+    // A chat gets its collection when it is first vectorized.
+    if (!collectionId) {
+        return {
+            name: 'Collection ID Format',
+            status: 'pass',
+            message: 'This chat has not been vectorized yet',
+            category: 'configuration'
+        };
+    }
 
     if (!integrity) {
         // Using fallback
@@ -469,7 +479,7 @@ export async function checkHashCollisionRate(settings) {
             return {
                 name: 'Hash Collision Rate',
                 status: 'pass',
-                message: 'Could not get collection ID',
+                message: 'This chat has not been vectorized yet',
                 category: 'configuration'
             };
         }

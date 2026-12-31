@@ -66,6 +66,7 @@ export function expandInclusiveGroups(groups, matchedHashes) {
                 virtualLinks.get(String(sourceHash)).push({
                     target: String(targetHash),
                     type: linkType,
+                    ...(linkType === 'soft' && Number.isFinite(group.boost) ? { boost: group.boost } : {}),
                     fromGroup: group.id,
                     groupName: group.name
                 });
@@ -167,7 +168,7 @@ export function enforceMandatoryGroups(chunks, groups, allChunksMap) {
             .filter(c => !c.disabled);
 
         if (availableMembers.length === 0) {
-            console.warn(`VectHare Groups: Mandatory group "${group.name}" has no available members to include`);
+            vhLog(`VectHare Groups: Mandatory group "${group.name}" has no available members to include`);
             continue;
         }
 

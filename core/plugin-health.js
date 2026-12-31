@@ -141,9 +141,9 @@ export async function readBackendServerInfo(backend) {
 // ---------------------------------------------------------------------------
 // SillyTavern version, shown beside the versions above. The ranges come from a
 // check of what VectHare and Similharity use against each SillyTavern release
-// (2026-11-20, up to 1.19.1). Update them when a newer release is checked.
+// (2026-12-31, up to 1.20.2). Update them when a newer release is checked.
 // ---------------------------------------------------------------------------
-const ST_CHECKED_UP_TO = '1.19.1'; // newest release checked
+const ST_CHECKED_UP_TO = '1.20.2'; // newest release checked
 const ST_FULL_FROM = '1.18.0';     // fully supported from here
 const ST_PARTIAL_FROM = '1.12.0';  // older than this does not work
 const ST_GOOGLE_FROM = '1.13.2';   // Google embeddings through the plugin

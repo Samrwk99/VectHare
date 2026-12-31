@@ -1047,13 +1047,26 @@ export function applyKeywordBoost(results, query, options = {}) {
         };
     });
 
-    // Sort by boosted score
-    boosted.sort((a, b) => b.score - a.score);
+    boosted.sort(byBoostedScore);
 
     const boostedCount = boosted.filter(r => r.keywordBoosted).length;
     vhLog(`[VectHare Keyword Boost] Applied keyword boosts to ${boostedCount}/${boosted.length} results (diminishing=${diminishingReturns})`);
 
     return boosted;
+}
+
+/** What a keyword-boosted result would score without the cap at 1.0. */
+export function uncappedScore(r) {
+    return r.uncappedScore ?? (r.originalScore ?? r.score ?? 0) * (r.keywordBoost ?? 1);
+}
+
+/**
+ * Sorts best first. VH-154: a boosted score stops at 1.0, so all good matches had
+ * the same score and their order was left to chance; among those, the one that
+ * would have scored higher without the cap comes first.
+ */
+export function byBoostedScore(a, b) {
+    return (b.score - a.score) || (uncappedScore(b) - uncappedScore(a));
 }
 
 /**

@@ -1003,7 +1003,7 @@ function renderTemporalDecayOptions() {
     const decayMode = decay.mode || 'exponential';
     const halfLife = decay.halfLife || 50;
     const linearRate = decay.linearRate || 0.01;
-    const minRelevance = decay.minRelevance || 0.3;
+    const minRelevance = decay.minRelevance ?? 0.3;
     const maxBoost = decay.maxBoost || 1.2;
 
     return `
@@ -1326,7 +1326,8 @@ function bindEvents() {
     });
     $(document).on('change', '#vecthare_cv_decay_min', function() {
         if (!currentSettings.temporalDecay) currentSettings.temporalDecay = {};
-        currentSettings.temporalDecay.minRelevance = parseFloat($(this).val()) || 0.3;
+        const floor = parseFloat($(this).val()); // 0 is allowed
+        currentSettings.temporalDecay.minRelevance = Number.isFinite(floor) ? floor : 0.3;
     });
     $(document).on('change', '#vecthare_cv_decay_max_boost', function() {
         if (!currentSettings.temporalDecay) currentSettings.temporalDecay = {};

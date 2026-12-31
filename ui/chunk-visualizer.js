@@ -277,6 +277,8 @@ async function saveAllChanges() {
 
       }, { label: 'Chunk edits' });
         pendingChanges.clear();
+        // Summaries just stored or removed must not be stored or removed again by the next save.
+        for (const chunk of allChunks) if (chunk.data) { delete chunk.data._newSummaries; delete chunk.data._deletedSummaries; }
         hasUnsavedChanges = false;
         toastr.success(`Saved changes to ${count} chunk(s)`, 'VectHare');
     } catch (error) {
@@ -439,7 +441,8 @@ function createModal() {
     // Remove existing
     $('#vecthare_visualizer_modal').remove();
 
-    const collectionName = currentCollectionId || 'Collection';
+    // (The name starts with the icon the title shows anyway.)
+    const collectionName = currentResults?.collectionName?.replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, '') || currentCollectionId || 'Collection';
     const isChat = isChatCollection();
     const icon = getCollectionIcon();
 
@@ -450,7 +453,7 @@ function createModal() {
                 <div class="vecthare-visualizer-header">
                     <div class="vecthare-visualizer-title">
                         <span class="vecthare-visualizer-title-icon">${icon}</span>
-                        <span>${escapeHtml(collectionName)}</span>
+                        <span title="${escapeHtml(currentCollectionId)}">${escapeHtml(collectionName)}</span>
                     </div>
                     <div class="vecthare-visualizer-header-actions">
                         <button class="vecthare-visualizer-save" id="vecthare_visualizer_save" title="Save changes">
@@ -983,7 +986,8 @@ function renderGroupsTab() {
             <div class="vecthare-detail-empty">Select a group to view details</div>
         </div>
     `);
-    renderGroupList();    
+    renderGroupList();
+    renderGroupDetailPanel();
 }
 
 /**
@@ -1075,7 +1079,7 @@ function renderGroupDetailPanel() {
                      style="${group.mode !== 'inclusive' || group.linkType !== 'soft' ? 'display:none' : ''}">
                     <label>Score Boost</label>
                     <input type="number" id="vecthare_group_boost" class="vecthare-group-input"
-                           value="${group.boost || 0.15}" min="0" max="1" step="0.05">
+                           value="${group.boost ?? 0.15}" min="0" max="1" step="0.05">
                 </div>
 
                 <div class="vecthare-group-setting-row vecthare-exclusive-settings" style="${group.mode !== 'exclusive' ? 'display:none' : ''}">
@@ -1325,7 +1329,8 @@ function bindGroupDetailEvents() {
 
     // Boost change
     $('#vecthare_group_boost').off('input').on('input', function() {
-        updateGroupSetting('boost', parseFloat($(this).val()) || 0.15);
+        const boost = parseFloat($(this).val());
+        updateGroupSetting('boost', Number.isFinite(boost) ? boost : 0.15); // 0 is allowed
     });
 
     // Mandatory toggle
@@ -1881,11 +1886,13 @@ function bindEvents() {
             return;
         }
         // Warn if switching chunks with unsaved changes
-        if (hasUnsavedChanges && uid !== selectedChunkId) {
+        // (only edited text is lost; other changes wait for Save)
+        const textEdited = $('#vecthare_save_text').length > 0 && !$('#vecthare_save_text').hasClass('vecthare-hidden');
+        if (textEdited && uid !== selectedChunkId) {
             if (!confirm('You have unsaved text changes. Switch chunks anyway?')) {
                 return;
             }
-            hasUnsavedChanges = false;
+            hasUnsavedChanges = pendingChanges.size > 0;
         }
         selectedChunkId = uid;
         renderChunkList();
@@ -1914,6 +1921,11 @@ function bindEvents() {
  * the identity ledger beforehand that the original association is obsolete.
  * @returns {Promise<number>} The replacement hash
  */
+/** The text of an edited box as it was typed; .text() ran its lines together. */
+function typedText(element) {
+    return String(element?.innerText ?? element?.textContent ?? '').replace(/\u00a0/g, ' ').trim();
+}
+
 /**
  * VH-051: a chunk whose text changed has a new hash. Everything that names it
  * by hash in this collection's settings follows: its notes, group membership,
@@ -1925,6 +1937,11 @@ function rehashChunkReferences(oldHash, newHash) {
     if (!currentCollectionId) return;
     const from = String(oldHash);
     const to = newHash === null || newHash === undefined ? null : String(newHash);
+    // Other changes to this chunk that are not saved yet go with it.
+    for (const key of [...pendingChanges.keys()].filter(key => String(key) === from)) {
+        if (to !== null) pendingChanges.set(newHash, { ...pendingChanges.get(key), ...(pendingChanges.get(newHash) || {}) });
+        if (to !== from) pendingChanges.delete(key);
+    }
     if (to !== null) {
         const oldMeta = getChunkMetadata(from, currentCollectionId);
         if (oldMeta) {
@@ -1942,7 +1959,14 @@ function rehashChunkReferences(oldHash, newHash) {
     }
     if (groupsChanged) saveGroups(groups);
     for (const item of allChunks || []) {
-        const meta = getChunkMetadata(String(item.hash), currentCollectionId);
+        let meta = getChunkMetadata(String(item.hash), currentCollectionId);
+        if (meta?.chunkLinks?.some(link => String(link.targetHash) === from)) {
+            const chunkLinks = meta.chunkLinks.map(link => (String(link.targetHash) === from ? { ...link, targetHash: to } : link))
+                .filter(link => link.targetHash !== null);
+            meta = { ...meta, chunkLinks };
+            saveChunkMetadata(String(item.hash), meta, currentCollectionId);
+            if (item.data) item.data.chunkLinks = chunkLinks;
+        }
         if (!Array.isArray(meta?.containedHashes) || !meta.containedHashes.some(h => String(h) === from)) continue;
         const containedHashes = meta.containedHashes.map(h => (String(h) === from ? to : h)).filter(h => h !== null);
         saveChunkMetadata(String(item.hash), { ...meta, containedHashes }, currentCollectionId);
@@ -2004,19 +2028,19 @@ function bindDetailEvents() {
 
     // Inline text editing - track changes
     $('#vecthare_chunk_text').on('input', function() {
-        const newText = $(this).text().trim();
+        const newText = typedText(this);
         if (newText !== originalText) {
             hasUnsavedChanges = true;
             $('#vecthare_save_text').removeClass('vecthare-hidden');
         } else {
-            hasUnsavedChanges = false;
+            hasUnsavedChanges = pendingChanges.size > 0;
             $('#vecthare_save_text').addClass('vecthare-hidden');
         }
     });
 
     // Save text changes
     $('#vecthare_save_text').on('click', async function() {
-        const newText = $('#vecthare_chunk_text').text().trim();
+        const newText = typedText($('#vecthare_chunk_text')[0]);
         if (!newText) return;
 
         $(this).prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin"></i> Saving...');
@@ -2031,7 +2055,7 @@ function bindDetailEvents() {
             chunk.hash = newHash;
             chunk.text = newText;
             chunk.data.text = newText;
-            hasUnsavedChanges = false;
+            hasUnsavedChanges = pendingChanges.size > 0;
 
             renderChunkList();
             renderDetailPanel();
@@ -2087,7 +2111,7 @@ function bindDetailEvents() {
 
     // Injection depth slider
     $('#vecthare_chunk_depth').on('input', function() {
-        const depth = parseInt($(this).val()) || 2;
+        const depth = parseInt($(this).val()) || 0; // 0 = after the last message
         $('#vecthare_chunk_depth_value').text(depth);
         chunk.data.depth = depth;
         updateChunkData(chunk.hash, { depth: chunk.data.depth });
@@ -2153,13 +2177,18 @@ function bindDetailEvents() {
         const index = $(this).closest('.vecthare-summary-item').data('index');
         const summaryText = chunk.data.summaries[index];
 
-        // Track for deletion on save
-        if (!chunk.data._deletedSummaries) chunk.data._deletedSummaries = [];
-        chunk.data._deletedSummaries.push(summaryText);
+        // Track for deletion on save (one added since the last save was never stored)
+        chunk.data._deletedSummaries ??= [];
+        if (chunk.data._newSummaries?.includes(summaryText)) {
+            chunk.data._newSummaries = chunk.data._newSummaries.filter(text => text !== summaryText);
+        } else {
+            chunk.data._deletedSummaries.push(summaryText);
+        }
 
         // Remove from local data
         chunk.data.summaries.splice(index, 1);
-        updateChunkData(chunk.hash, { summaries: chunk.data.summaries, _deletedSummaries: chunk.data._deletedSummaries });
+        updateChunkData(chunk.hash, { summaries: chunk.data.summaries, _deletedSummaries: chunk.data._deletedSummaries,
+            _newSummaries: chunk.data._newSummaries });
         renderDetailPanel();
     });
 
@@ -2169,12 +2198,18 @@ function bindDetailEvents() {
             const summaryText = summary.trim();
 
             // Track for vectorization on save
-            if (!chunk.data._newSummaries) chunk.data._newSummaries = [];
-            chunk.data._newSummaries.push(summaryText);
+            // (one removed and typed again before saving is simply still there)
+            chunk.data._newSummaries ??= [];
+            if (chunk.data._deletedSummaries?.includes(summaryText)) {
+                chunk.data._deletedSummaries = chunk.data._deletedSummaries.filter(text => text !== summaryText);
+            } else {
+                chunk.data._newSummaries.push(summaryText);
+            }
 
             // Add to local data
             chunk.data.summaries.push(summaryText);
-            updateChunkData(chunk.hash, { summaries: chunk.data.summaries, _newSummaries: chunk.data._newSummaries });
+            updateChunkData(chunk.hash, { summaries: chunk.data.summaries, _newSummaries: chunk.data._newSummaries,
+                _deletedSummaries: chunk.data._deletedSummaries });
             renderDetailPanel();
         }
     });

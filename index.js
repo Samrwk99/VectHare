@@ -151,6 +151,7 @@ const defaultSettings = {
     // Global defaults for new collections
     default_decay_enabled: false,    // Whether new collections have temporal weighting enabled
     default_decay_type: 'decay',     // 'decay' or 'nostalgia' for new collections
+    new_collection_settings: null,   // Default Collection Settings (core/collection-defaults.js); null = nothing chosen
 
     // RAG Prompt Context (Global level)
     // Wraps ALL injected content with context prompts and/or XML tags
@@ -362,11 +363,15 @@ async function onVectorizeAllClick() {
         // existing collection, offer a confirmed rebuild instead of silently
         // reusing the old settings or writing into an incompatible collection.
         let plan;
+        // Right after start-up the list of collections may still be loading.
+        const slow = setTimeout(() => toastr.info('Checking this chat\'s collection, the run starts right after…', 'VectHare'), 1500);
         try {
             plan = await planChatVectorizationRebuild(settings);
         } catch (error) {
             console.error('VectHare: Rebuild preflight failed:', error);
             plan = { action: 'vectorize' }; // never block the normal path on a preflight bug
+        } finally {
+            clearTimeout(slow);
         }
 
         if (plan.action === 'blocked' && plan.unverifiedClaim) {
@@ -1052,7 +1057,9 @@ jQuery(async () => {
     // Run vector sync tasks on message events
     // Note: Semantic WI injection happens in the generate_interceptor (rearrangeChat), not here
     eventSource.on(event_types.MESSAGE_SENT, onChatEvent);
-    eventSource.on(event_types.MESSAGE_RECEIVED, onChatEvent);
+    // (Continue and append change the last message: its earlier text is cleaned up like an edit's.)
+    eventSource.on(event_types.MESSAGE_RECEIVED, (messageId, type, ...rest) =>
+        (['continue', 'append', 'appendFinal'].includes(type) ? onChatMutationEvent : onChatEvent)(messageId, type, ...rest));
     // SillyTavern's context line (the orange dashed line): read right after it
     // is set for each prompt (core/context-line.js), shown in the panel.
     if (event_types.GENERATION_STARTED) {

@@ -811,11 +811,30 @@ function getCollectionDisplayName(collectionId, metadata) {
     if (collectionMeta.displayName) {
         return collectionMeta.displayName;
     }
+    // VH-152: the new collection of a rebuild belongs to no chat until it is
+    // complete; name it after the chat it is being made for.
+    if (['staging', 'failed', 'unverified', 'verified_uncommitted'].includes(collectionMeta.rebuildState)) {
+        const source = getBoundChatDetails(collectionMeta.rebuildFrom);
+        if (source) return `💬 ${source.chat} (${collectionMeta.rebuildState === 'staging' ? 'new version' : 'unfinished rebuild'})`;
+    }
 
     // New opaque chat IDs have no name to decode. Use their verified binding.
-    if (isQuarantinedChatCollection(collectionId)) return '💬 Unassigned (preserved)';
+    if (isQuarantinedChatCollection(collectionId)) {
+        // The replaced collection of a rebuild, kept beside the new one.
+        const successor = collectionMeta.supersededBy && getBoundChatDetails(collectionMeta.supersededBy);
+        if (successor) return `💬 ${successor.chat} (old version)`;
+        const deleted = collectionMeta.deletedChat?.filename;
+        return deleted ? `💬 ${deleted}` : '💬 Unassigned (preserved)';
+    }
     const bound = getBoundChatDetails(collectionId);
     if (bound) return `💬 ${bound.chat}`;
+
+    // VH-152: content is known by what it was made from (a lorebook, a file, a
+    // page), not by its id.
+    if (collectionMeta.sourceName && !['chat', undefined, null].includes(collectionMeta.contentType)) {
+        const icon = { lorebook: '📚', character: '👤', url: '🌐', wiki: '🌐', youtube: '🎬' }[collectionMeta.contentType] || '📄';
+        return `${icon} ${collectionMeta.sourceName}`;
+    }
 
     // Generate name based on type
     const context = getContext();
@@ -1150,8 +1169,13 @@ async function discoverViaPlugin(settings, readOnly = false) {
             }
 
             // Register all discovered collections with backend:source:id format
+            // VH-152: an empty store that does not say which provider it is for is
+            // listed, but not registered as a second collection of that name.
+            const withoutSource = key => { const { backend, source } = parseRegistryKey(key); return Boolean(backend) && !source; };
+            for (const key of getCollectionRegistry().filter(withoutSource)) unregisterCollection(key);
             let newRegistrations = 0;
             for (const key of uniqueKeys) {
+                if (withoutSource(key)) continue;
                 if (!getCollectionRegistry().includes(key)) {
                     newRegistrations++;
                     console.debug(`   ➕ Registering: ${key}`);
@@ -1622,6 +1646,14 @@ export async function loadAllCollections(settings, autoDiscover = true, options 
     // migrated, pruned or registered: discovery only reports what the backends
     // hold, and the discovered keys are listed alongside the stored ones.
     const readOnly = options.readOnly === true;
+    // VH-152: only these collections, looked at afresh (a live update of an open
+    // Browser): not every collection is checked again for one that changed.
+    const only = options.only ? new Set(options.only) : null;
+    if (only) {
+        for (const key of Object.keys(pluginCollectionData || {})) {
+            if (only.has(parseRegistryKey(key).collectionId)) delete pluginCollectionData[key];
+        }
+    }
     if (!readOnly) {
         // Clean up registry first (remove nulls and duplicates)
         cleanupCollectionRegistry();
@@ -1655,11 +1687,11 @@ export async function loadAllCollections(settings, autoDiscover = true, options 
     for (const key of [...(readOnly ? discovered : []), ...registry, ...recordKeys]) {
         if (typeof key !== 'string' || !key) continue;
         const identity = parseRegistryKey(key).collectionId || key;
-        if (seenIdentities.has(identity)) continue;
+        if (seenIdentities.has(identity) || (only && !only.has(identity))) continue;
         seenIdentities.add(identity);
         identityKeys.push(key);
     }
-    if (identityKeys.length > registry.length) {
+    if (!only && identityKeys.length > registry.length) {
         console.debug(`VectHare: ${identityKeys.length - registry.length} collection(s) exist only in VectHare's metadata file`);
     }
 
@@ -1678,8 +1710,12 @@ export async function loadAllCollections(settings, autoDiscover = true, options 
             // Use unified registry key parser from collection-ids.js
             const parsedKey = parseRegistryKey(registryKey);
             const collectionId = parsedKey.collectionId;
-            const registrySource = parsedKey.source;
-            const registryBackend = parsedKey.backend;
+            // VH-152: a first vectorization that has not saved anything yet has no
+            // registry entry; its record says where it writes.
+            const planned = parsedKey.backend && parsedKey.source ? null : getStoredCollectionRecord(collectionId)?.record?.firstInsertConfig;
+            const isPlanned = Boolean(planned?.storage?.backend && planned?.embedding?.provider);
+            const registrySource = isPlanned ? planned.embedding.provider : parsedKey.source;
+            const registryBackend = isPlanned ? planned.storage.backend : parsedKey.backend;
 
             vhLog(`VectHare: Loading collection: ${collectionId} (backend: ${registryBackend || 'unknown'}, source: ${registrySource || 'unknown'})`);
 
@@ -1707,7 +1743,7 @@ export async function loadAllCollections(settings, autoDiscover = true, options 
             let destinationQualified = Boolean(registryBackend && registrySource);
             // Where {backend, source} came from, so the metadata viewer can
             // never present a backend query's answer as a stored field.
-            let destinationOrigin = destinationQualified ? 'registry-key' : 'assumed';
+            let destinationOrigin = isPlanned ? 'first-run' : destinationQualified ? 'registry-key' : 'assumed';
             let model = '';
             let models = [];
 
@@ -1752,9 +1788,14 @@ export async function loadAllCollections(settings, autoDiscover = true, options 
                 // real empty collections and recreating deleted ones on every
                 // refresh. Existence is established read-only first, and a
                 // count is only read once a destination is confirmed.
-                vhLog(`VectHare:   Using fallback mode - checking standard first (read-only)`);
-                const candidates = [{ ...settings, vector_backend: 'standard' }];
-                if (settings.vector_backend && settings.vector_backend !== 'standard') {
+                vhLog(`VectHare:   Using fallback mode - checking the recorded destination first (read-only)`);
+                const recorded = registryBackend === 'vectra' ? 'standard' : registryBackend;
+                // Where the record says it is comes first: a Qdrant collection must
+                // not be counted as empty because LanceDB is selected today.
+                const candidates = recorded && recorded !== 'standard' && registrySource
+                    ? [{ ...settings, vector_backend: recorded, source: registrySource }] : [];
+                candidates.push({ ...settings, vector_backend: 'standard', ...(recorded === 'standard' && registrySource ? { source: registrySource } : {}) });
+                if (settings.vector_backend && !candidates.some(c => c.vector_backend === settings.vector_backend)) {
                     candidates.push({ ...settings });
                 }
                 let located = null;

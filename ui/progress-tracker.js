@@ -1105,10 +1105,6 @@ export class ProgressTracker {
                 const remaining = this.stats.totalChunksToEmbed - this.stats.embeddedChunks;
                 const displayText = `${this.stats.embeddedChunks}/${this.stats.totalChunksToEmbed} (${remaining} left)`;
                 els.chunks.textContent = displayText;
-            } else if (this.stats.totalChunks > this.stats.processedItems && this.stats.processedItems > 0) {
-                // Messages are being split into multiple chunks
-                const avgChunks = (this.stats.totalChunks / this.stats.processedItems).toFixed(1);
-                els.chunks.textContent = `${this.stats.totalChunks} (~${avgChunks}/msg)`;
             } else {
                 els.chunks.textContent = `${this.stats.totalChunks}`;
             }

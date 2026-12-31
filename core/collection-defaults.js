@@ -1,11 +1,18 @@
 /**
- * Defaults for new collections (settings panel: "New Collection Defaults").
+ * Defaults for new collections (settings panel: "New Collection Defaults"):
+ * how text is stored (Default Vectorizing Settings) and when and how the
+ * collection is used (Default Collection Settings, at the end of this file).
  * The Vectorize dialog starts from these and can change them for one
  * vectorization; Sync Chat uses them for a chat vectorized for the first time.
  * Existing collections always keep their own saved settings.
  */
-import { extension_settings } from '../../../../extensions.js';
-import { getDefaultDecayForType } from './collection-metadata.js';
+import { extension_settings, getContext } from '../../../../extensions.js';
+import {
+    getDefaultDecayForType, getStoredCollectionRecord, setCollectionMeta, setCollectionLock, setCollectionCharacterLock,
+    addCollectionToChatPolicy, getChatCollectionPolicy, setChatCollectionPolicy,
+} from './collection-metadata.js';
+import { getBoundChatDetails, getChatOwner, normChat } from './collection-ids.js';
+import { getCurrentChatId } from '../../../../../script.js';
 import { getCleaningSettings, getPatternsForPreset } from './text-cleaning.js';
 import { LIVE_CHAT_STRATEGIES } from './content-types.js';
 
@@ -53,4 +60,76 @@ export function getNewCollectionDefaults(contentType) {
         defaults.batchSize = clampBatchSize(settings.batch_size);
     }
     return defaults;
+}
+
+// ---------------------------------------------------------------------------
+// VH-153: Default Collection Settings - what a new collection's own Collection
+// Settings start with. Written once, when the collection is made.
+// ---------------------------------------------------------------------------
+
+/** The record fields and their values without any choice (as in collection-metadata.js). */
+const PLAIN_COLLECTION_SETTINGS = {
+    alwaysActive: false, lockMode: 'prefer', exclusiveWhenActive: false, exclusiveScope: 'lorebook',
+    triggers: [], triggerMatchMode: 'any', triggerCaseSensitive: false, triggerScanDepth: 5,
+    conditions: { enabled: false, logic: 'AND', rules: [] },
+    context: '', xmlTag: '', position: null, depth: null,
+};
+
+/** The choices of the Default Collection Settings window, complete. */
+export function getNewCollectionSettings() {
+    return structuredClone({
+        ...PLAIN_COLLECTION_SETTINGS,
+        lockToChat: false,
+        lockToCharacter: false,
+        chatPolicy: 'normal',
+        ...(extension_settings.vecthare?.new_collection_settings || {}),
+        temporalDecay: getDefaultDecayForType('chat'),
+    });
+}
+
+/** The open chat, for a collection that is about to be made from it: { owner, chat }, or null. */
+export function currentOriginChat() {
+    const owner = getChatOwner(getContext());
+    const chat = normChat(getCurrentChatId());
+    return owner && chat ? { owner, chat } : null;
+}
+
+/**
+ * Gives a collection that was just created the Default Collection Settings.
+ * Happens once per collection, and never replaces something already set on it.
+ * (Temporal weighting is written by the vectorizers, which let the Vectorize
+ * window choose it per run.)
+ * @param {string} collectionId
+ * @param {{owner: {type: string, id: string}, chat: string}|null} [origin] The chat it was created
+ *   from, as it was when the run started. A chat's own collection knows its chat.
+ * @returns {boolean} whether they were applied now
+ */
+export function applyNewCollectionSettings(collectionId, origin = null) {
+    const record = getStoredCollectionRecord(collectionId)?.record || {};
+    // A rebuild takes over the settings of the collection it replaces.
+    if (record.newCollectionSettingsApplied || record.rebuildFrom) return false;
+    const chosen = getNewCollectionSettings();
+    const update = { newCollectionSettingsApplied: true };
+    for (const [field, plain] of Object.entries(PLAIN_COLLECTION_SETTINGS)) {
+        const untouched = record[field] === undefined || JSON.stringify(record[field]) === JSON.stringify(plain);
+        if (untouched) update[field] = chosen[field];
+    }
+    setCollectionMeta(collectionId, update);
+
+    const own = getBoundChatDetails(collectionId);
+    const { owner, chat } = own || origin || {};
+    if (!owner || !chat) return true; // made with no chat open: nothing to lock to
+    // The policy is the chat's: set with the chat's own collection only, and not over a choice made there.
+    if (own && chosen.chatPolicy !== 'normal' && getChatCollectionPolicy(chat, owner).mode === 'normal') {
+        setChatCollectionPolicy(chat, { mode: chosen.chatPolicy }, owner);
+    }
+    if (record.lockedToChatIds?.length || record.lockedToCharacterIds?.length || record.lockedToChatId) return true;
+    if (chosen.lockToChat) {
+        setCollectionLock(collectionId, chat);
+        // A chat that goes by its selected collections would pass over one that is only locked to it.
+        if (getChatCollectionPolicy(chat, owner).mode !== 'normal') addCollectionToChatPolicy(chat, collectionId, owner);
+    }
+    // (A group chat has no single character.)
+    if (chosen.lockToCharacter && owner.type === 'character') setCollectionCharacterLock(collectionId, owner.id);
+    return true;
 }

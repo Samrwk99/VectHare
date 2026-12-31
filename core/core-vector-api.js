@@ -47,7 +47,7 @@ import { insertJobsSupported } from '../backends/insert-job.js';
 import { applyKeywordBoosts, getOverfetchAmount } from './keyword-boost.js';
 import { applyBM25Scoring } from './bm25-scorer.js';
 import { hybridSearch } from './hybrid-search.js';
-import { resolveCollectionOperationSettings, snapshotCollectionOperationSettings, buildInitialConfigRequest,
+import { resolveCollectionOperationSettings, snapshotCollectionOperationSettings, buildInitialConfigRequest, noteChunksChanged,
     createInitialVectorizationConfig, readInitialVectorizationConfig,
     assertCollectionOperationSettingsStable,
     noteCollectionHashClaims, forgetCollectionHashClaims, hasSharedChunkRecords,
@@ -85,6 +85,13 @@ function notifyDatabaseChanged(collectionId = null) {
     if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
         window.dispatchEvent(new CustomEvent('vecthare:database-changed', { detail: { collectionId } }));
     }
+}
+
+// VH-152: chunks were added, changed or removed; the Database Browser lists the
+// latest change first. (Not for a purge: that must not touch the record.)
+function notifyChunksChanged(collectionId) {
+    try { noteChunksChanged(collectionId); } catch { /* the order is a convenience */ }
+    notifyDatabaseChanged(collectionId);
 }
 
 // The plugin retains an exact, VectHare-owned purge intent across reloads.
@@ -313,9 +320,13 @@ async function obtainQueryVector(searchText, settings, backend, queryVectorCache
  */
 export async function prepareQueryVectors(collectionIds, searchText, settings, queryVectorCache) {
     const seen = new Set();
-    for (const collectionId of collectionIds) {
+    // VH-160: the saved settings of all collections are read side by side (then remembered).
+    const all = await AsyncUtils.parallel(collectionIds.map(collectionId => async () => {
+        try { return await getQueryCollectionSettings(collectionId, settings); } catch { return null; }
+    }), 8);
+    for (const [index, collectionId] of collectionIds.entries()) {
         try {
-            const resolved = await getQueryCollectionSettings(collectionId, settings);
+            const resolved = all[index];
             if (!resolved) continue;
             const key = queryVectorKey(resolved);
             if (seen.has(key)) continue;
@@ -1093,12 +1104,13 @@ const milvusTooLongNoted = new Set();
  *   Without it an aborted signal does the same, and ends in an AbortError if anything is left.
  * @param {object|null} [options.initialConfig] First-vectorization settings of a new
  *   collection, saved by the plugin together with the first chunks.
+ * @param {(count: number) => void} [options.onSave] Called once for every save, with the chunks it wrote
  * @returns {Promise<{stored: string[], skipped: string[], cancelled: boolean}>}
  *   stored: hashes written; skipped: hashes that can never be stored (said once to the user).
  *   A thrown error carries `stored` too, and `failedHash` when one text was refused.
  */
 export async function insertVectorItems(collectionId, items, settings, onProgress = null, abortSignal = null,
-    { shouldStop = null, initialConfig = null } = {}) {
+    { shouldStop = null, initialConfig = null, onSave = null } = {}) {
     const given = items;
     assertVectHareCollectionForWrite(collectionId);
     // 9b: saved settings found in more than one place -> no writes.
@@ -1208,7 +1220,7 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
     const noteStored = hashes => {
         const before = stored.size;
         for (const hash of hashes) if (wanted.has(String(hash))) stored.add(String(hash));
-        if (stored.size > before) notifyDatabaseChanged(collectionId);
+        if (stored.size > before) notifyChunksChanged(collectionId);
     };
 
     /** Writes one batch (with vectors or without); retries only what is not saved yet. */
@@ -1223,8 +1235,11 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
                 shouldStop: wantsStop,
                 initialConfig: initialConfig && buildInitialConfigRequest(collectionId, initialConfig, settings),
                 retry: attempts++ > 0,
+                onSave: count => {
+                    onSave?.(count);
+                    notifyChunksChanged(collectionId);
+                },
                 onProgress: (saved, _total, embedded) => {
-                    if (saved > 0) notifyDatabaseChanged(collectionId);
                     report('Embedding and saving', before + saved, before + embedded);
                 },
             };
@@ -1238,6 +1253,7 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
                 const result = await (effectiveRateLimitCalls(settings) > 0 && !todo[0].vector
                     ? dynamicRateLimiter.execute(send, settings) : send());
                 noteStored(Array.isArray(result?.stored) ? result.stored : todo.map(item => item.hash));
+                if (!jobs) onSave?.(todo.length); // no word about the steps: the batch was one save
                 if (result?.cancelled) {
                     todo = todo.filter(item => !stored.has(String(item.hash)));
                     if (wantsStop() || !todo.length) { cancelled = todo.length > 0; return; }
@@ -1390,7 +1406,7 @@ export async function deleteVectorItems(collectionId, hashes, settings, abortSig
         );
         // VEC-18: Record successful delete operation
         recordDelete(settings?.vector_backend || 'standard', hashes.length);
-        notifyDatabaseChanged(collectionId);
+        notifyChunksChanged(collectionId);
         return result;
     } catch (error) {
         // VEC-18: Record error
@@ -1660,6 +1676,8 @@ export async function queryMultipleCollections(collectionIds, searchText, topK, 
     return results;
 }
 
+const SEARCH_CONCURRENCY = 4;
+
 async function queryMultipleCollectionsForSettings(collectionIds, searchText, topK, threshold, settings) {
     const queryChunking = { pipeline: 'rag', strategy: 'query' };
     const capturedConfig = createInitialVectorizationConfig(settings, queryChunking);
@@ -1698,8 +1716,8 @@ async function queryMultipleCollectionsForSettings(collectionIds, searchText, to
     // Check if hybrid search is enabled - process each collection with hybrid search
     if (settings.hybrid_search_enabled) {
         vhLog('[VectHare] Hybrid search enabled for multi-collection query');
-        const processedResults = {};
-        for (const collectionId of collectionIds) {
+        const processedResults = Object.fromEntries(collectionIds.map(id => [id, null])); // keeps their order
+        await AsyncUtils.parallel(collectionIds.map(collectionId => async () => {
             try {
                 const queryStart = Date.now();
                 processedResults[collectionId] = await hybridSearch(collectionId, searchText, topK, settings, { queryVector });
@@ -1711,7 +1729,7 @@ async function queryMultipleCollectionsForSettings(collectionIds, searchText, to
                 recordError(settings?.vector_backend || 'standard', error);
                 processedResults[collectionId] = { hashes: [], metadata: [] };
             }
-        }
+        }), queryVector ? SEARCH_CONCURRENCY : 1);
         return processedResults;
     }
 
@@ -1722,7 +1740,11 @@ async function queryMultipleCollectionsForSettings(collectionIds, searchText, to
     const queryStart = Date.now();
     let rawResults;
     try {
-        rawResults = await backend.queryMultipleCollections(collectionIds, searchText, overfetchAmount, threshold, settings, queryVector);
+        // VH-160: a few at a time once the query is embedded, not one after another.
+        const search = ids => backend.queryMultipleCollections(ids, searchText, overfetchAmount, threshold, settings, queryVector);
+        rawResults = queryVector
+            ? Object.assign({}, ...await AsyncUtils.parallel(collectionIds.map(id => () => search([id])), SEARCH_CONCURRENCY))
+            : await search(collectionIds);
         const queryLatency = Date.now() - queryStart;
         recordQuery(settings?.vector_backend || 'standard', queryLatency);
     } catch (error) {
@@ -2295,7 +2317,9 @@ export async function updateChunkText(collectionId, hash, newText, settings) {
     await assertStorageWritable(collectionId, settings);
     settings = await resolveEmbeddingSettingsForEdit(collectionId, settings);
     const backend = await getBackend(settings);
-    return await backend.updateChunkText(collectionId, hash, newText, settings);
+    const result = await backend.updateChunkText(collectionId, hash, newText, settings);
+    notifyChunksChanged(collectionId);
+    return result;
 }
 
 /**

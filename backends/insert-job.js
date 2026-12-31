@@ -66,9 +66,9 @@ export class ConnectionLostError extends Error {
 function answerFromStatus(status) {
     const failed = status.state === 'failed';
     const body = failed
-        ? { error: status.error || 'Insert failed', stored: status.storedHashes, failedHash: status.failedHash,
+        ? { error: status.error || 'Insert failed', stored: status.storedHashes, saves: status.saves, failedHash: status.failedHash,
             ...(status.storage ? { storage: status.storage } : {}) }
-        : { success: true, inserted: status.storedHashes.length, total: status.total, stored: status.storedHashes,
+        : { success: true, inserted: status.storedHashes.length, total: status.total, stored: status.storedHashes, saves: status.saves,
             cancelled: status.state === 'cancelled', ...(status.storage ? { storage: status.storage } : {}) };
     return new Response(JSON.stringify(body), { status: failed ? 500 : 200,
         statusText: failed ? 'Internal Server Error' : 'OK', headers: { 'Content-Type': 'application/json' } });
@@ -100,6 +100,8 @@ async function recoverLostAnswer(operationId, cause) {
  * @param {string} control.logicalId The collection's own id (inside a shared store)
  * @param {() => boolean} [control.shouldStop] Asked often; true ends the insert early, keeping what is done
  * @param {(saved: number, total: number, embedded: number) => void} [control.onProgress]
+ * @param {(count: number, storedInThisInsert: number) => void} [control.onSave] Once for every save, in order
+ * @param {(storage: object) => void} [control.onStorage] The store the plugin chose, as soon as it is known
  * @param {object|null} [control.initialConfig] Settings to save with the first chunks
  * @param {boolean} [control.retry] A retry: leave out what is already stored
  * @returns {Promise<Response>}
@@ -110,6 +112,25 @@ export async function requestInsert(body, control = null) {
     });
     if (!control || !await insertJobsSupported()) return await send({});
 
+    // Every save is reported once: while the insert runs, the last ones from its answer.
+    let savesReported = 0, savedSoFar = 0, storageReported = false;
+    const reportSaves = (saves, storage) => {
+        if (!storageReported && typeof storage?.physical === 'string') {
+            storageReported = true;
+            control.onStorage?.(storage);
+        }
+        for (const count of (Array.isArray(saves) ? saves : []).slice(savesReported)) {
+            savesReported++;
+            savedSoFar += count;
+            control.onSave?.(count, savedSoFar);
+        }
+    };
+    const reportAnswer = async response => {
+        const answer = await response.clone().json().catch(() => null);
+        // (A plugin that does not list its saves: what it stored counts as one.)
+        reportSaves(answer?.saves ?? (answer?.stored?.length ? [answer.stored.length] : []), answer?.storage);
+        return response;
+    };
     const operationId = crypto.randomUUID?.() ?? `op_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     let outcome = null;
     // (A page in the background gets its timers late; the answer itself does not.)
@@ -136,6 +157,7 @@ export async function requestInsert(body, control = null) {
         if (outcome) break;
         if (status?.known) {
             lastSeen = Date.now();
+            reportSaves(status.saves, status.storage);
             const now = `${status.stored}/${status.embedded}`;
             if (now !== reported) {
                 reported = now;
@@ -150,15 +172,16 @@ export async function requestInsert(body, control = null) {
             const last = await ask('status', { operationId, hashes: true }).catch(() => null);
             const error = overdue ? new DOMException('Aborted by user (Stop)', 'AbortError')
                 : new NoProgressError(Math.round(limits.noProgress / 1000));
+            reportSaves(last?.saves, last?.storage);
             error.stored = last?.storedHashes || [];
             throw error;
         }
     }
     if (outcome.error) {
         vhLog(`VectHare: insert answer lost (${outcome.error.message}); asking the plugin what was saved`);
-        return await recoverLostAnswer(operationId, outcome.error);
+        return await reportAnswer(await recoverLostAnswer(operationId, outcome.error));
     }
-    return outcome.response;
+    return await reportAnswer(outcome.response);
 }
 
 /** Hashes an insert's answer names as saved; null when it does not say (older plugin). */

@@ -2,7 +2,7 @@
 
 > *It's like having a perfect memory for your roleplay conversations.* VectHare brings intelligent context retrieval to SillyTavern with temporal decay, conditional activation, and multiple vector backends.
 
-![Version](https://img.shields.io/badge/version-4.0.4-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
+![Version](https://img.shields.io/badge/version-4.0.5-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
 
 ---
 
@@ -69,7 +69,7 @@ VectHare is an **advanced Retrieval-Augmented Generation (RAG) system** for Sill
 - **Per Scene**: Scene-marked groups become chunks
 
 ### 🗃️ Database Browser
-- Browse all vector collections (chat, lorebook, character)
+- Browse all vector collections (chat, lorebook, character), newest first; the open chat's own collection carries a "Current chat" tag
 - View chunk counts and metadata
 - Enable/disable collections on the fly
 - Export and import collections for backup/sharing
@@ -260,13 +260,22 @@ This fork ships with `auto_update: false` in its manifest, so SillyTavern will n
 **How VectHare knows what is in the context:** after each reply it measures the prompt SillyTavern sent (everything except the chat and the memories: system prompt, character, World Info...). The next message uses your current context size and response length with that measurement, so changing either mid-chat takes effect at once. A small safety margin keeps memories slightly below the true top, so a little extra World Info can't push them out. Before the first reply in a chat VectHare estimates (60% of the context). In Text Completion, "top of the context" is exact: SillyTavern reserves room for the memories and places them just above the oldest message that fits. Background generations (Summarize and the like) are not measured, and are sent without memories.
 
 ### 🆕 New Collection Defaults
-Starting settings when you vectorize something new; you can change them each time, and existing collections keep their own.
+What new collections start with. Existing collections keep their own settings.
+
+**Default Vectorizing Settings** - how text is stored; you can change it each time you vectorize:
 | Setting | Description |
 |---------|-------------|
 | **Chunking Strategy (chats)** | Per Message, Conversation Turns (with pairing order) or Message Batch (with batch size) |
 | **Text Cleaning** | Preset, or Custom patterns from the Text Cleaning manager |
 | **Keyword Extraction** | Off / Minimal / Balanced / Aggressive, and the keyword weight |
-| **Temporal Weighting** | Off, Decay or Nostalgia |
+
+**Default Collection Settings** - when and how a collection is used. The same window as a collection's own Collection Settings; what you choose is given to every collection once, when it is created:
+| Setting | Description |
+|---------|-------------|
+| **Lock to the chat they were created from** | For lorebooks and documents: used in that chat (off by default). A chat's own memories are used there anyway |
+| **Lock to the character of that chat** | Used in all your chats with that character (off by default). Does nothing in group chats |
+| **Collection policy for new chats** | Set when a chat's own collection is created |
+| **Everything else** | Always Active, lock behavior, suppressing peers, triggers, conditions, temporal weighting, prompt context and injection position |
 
 ### ⏰ Temporal Decay (per collection)
 | Setting | Description |

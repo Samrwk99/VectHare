@@ -25,7 +25,7 @@ function startPlugin({ jobs = true, msPerText = 300 } = {}) {
         if (url.endsWith('/insert-jobs/status')) {
             const job = mine.job;
             if (!job || job.id !== body.operationId) return json({ success: true, known: false });
-            return json({ success: true, known: true, state: job.state, total: job.total, embedded: job.stored.length, stored: job.stored.length,
+            return json({ success: true, known: true, state: job.state, total: job.total, embedded: job.stored.length, stored: job.stored.length, saves: job.saves,
                 idleMs: job.finished ? 0 : Date.now() - job.movedAt,
                 ...(body.hashes || job.finished ? { storedHashes: [...job.stored] } : {}), ...(job.finished ? { finished: true, error: job.error } : {}) });
         }
@@ -33,7 +33,7 @@ function startPlugin({ jobs = true, msPerText = 300 } = {}) {
         if (url.endsWith('/insert-jobs/settle')) { mine.settles.push(body); return json({ success: true, running: 0, abandoned: 0 }); }
         if (url.endsWith('/chunks/insert')) {
             mine.inserts.push(body);
-            const job = mine.job = { id: body.operationId, total: body.items.length, stored: [], state: 'running', movedAt: Date.now() };
+            const job = mine.job = { id: body.operationId, total: body.items.length, stored: [], saves: [], state: 'running', movedAt: Date.now() };
             for (const item of body.items) {
                 if (job.cancelled) break;
                 if (body.skipStored && mine.stored.has(item.hash)) { job.stored.push(item.hash); continue; }
@@ -43,11 +43,11 @@ function startPlugin({ jobs = true, msPerText = 300 } = {}) {
                     Object.assign(job, { finished: true, state: 'failed', error: 'input refused' });
                     return json({ error: 'input refused', stored: job.stored, failedHash: item.hash }, 500);
                 }
-                mine.embedded.push(item.hash); mine.stored.add(item.hash); job.stored.push(item.hash); job.movedAt = Date.now();
+                mine.embedded.push(item.hash); mine.stored.add(item.hash); job.stored.push(item.hash); job.saves.push(1); job.movedAt = Date.now();
             }
             Object.assign(job, { finished: true, state: job.stored.length < job.total ? 'cancelled' : 'done' });
             if (mine.dropAnswer) { mine.dropAnswer = false; throw new TypeError('Failed to fetch'); }
-            return json({ success: true, inserted: job.stored.length, total: job.total, ...(mine.jobs ? { stored: job.stored, cancelled: job.state === 'cancelled' } : {}) });
+            return json({ success: true, inserted: job.stored.length, total: job.total, ...(mine.jobs ? { stored: job.stored, saves: job.saves, cancelled: job.state === 'cancelled' } : {}) });
         }
         return json({ success: true, healthy: true, items: [] });
     });
@@ -69,6 +69,17 @@ describe('requestInsert', () => {
         const response = await requestInsert(body(2), { logicalId: 'vecthare_chat_a', initialConfig: { a: 1 } });
         expect(response.ok).toBe(true);
         expect(Object.keys(plugin.inserts[0]).sort()).toEqual(['backend', 'collectionId', 'items']);
+    });
+
+    it('reports every save exactly once, also the ones only the answer tells of', async () => {
+        for (const dropAnswer of [false, true]) {
+            startPlugin({ msPerText: 170 });
+            plugin.dropAnswer = dropAnswer;
+            const saves = [], during = [];
+            await requestInsert(body(6), { logicalId: 'a', onSave: count => { saves.push(count); during.push(!plugin.job.finished); } });
+            expect(saves).toEqual([1, 1, 1, 1, 1, 1]);
+            expect(during[0]).toBe(true); // not all at the end
+        }
     });
 
     it('reports what the plugin has saved while the batch is still running', async () => {

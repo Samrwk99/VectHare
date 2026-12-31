@@ -284,8 +284,10 @@ async function ownerChats(owner, ctx = getContext()) {
             // /group/info omits chat_metadata; read the actual saved header.
             const batch = await Promise.all(group.chats.slice(i, i + 4).map(chat =>
                 postJson('/api/chats/group/get', { id: chat })));
-            if (batch.some(data => !Array.isArray(data) || !data[0] || typeof data[0] !== 'object')) return null;
-            result.push(...batch.map((data, j) => ({ chat: normChat(group.chats[i + j]), meta: data[0].chat_metadata ?? {} })));
+            // An empty answer: the group's chat was never saved, so it claims nothing
+            // (one such group used to keep every deleted chat's collection from being removed).
+            if (batch.some(data => !Array.isArray(data) || (data.length && (!data[0] || typeof data[0] !== 'object')))) return null;
+            result.push(...batch.map((data, j) => ({ chat: normChat(group.chats[i + j]), meta: data[0]?.chat_metadata ?? {} })));
         }
         return result;
     } catch (error) {
@@ -977,7 +979,10 @@ export async function anotherChatClaimsCollection(rec, id, ctx = getContext()) {
     for (const owner of owners) {
         const all = await ownerChats(owner, ctx);
         if (all === null) return null;
-        if (all.some(file => !(sameOwner(owner, rec.owner) && file.chat === rec.chat) && (
+        // A branch shares its original's integrity id. A chat with a collection of
+        // its own does not claim this one (a deleted branch's collection used to stay).
+        const hasOwn = file => findBound(owner, file.chat).some(([other]) => other !== id);
+        if (all.some(file => !(sameOwner(owner, rec.owner) && file.chat === rec.chat) && !hasOwn(file) && (
             file.meta?.vecthare_binding?.collectionId === id ||
             (rec.bindingKind === 'vecthare-settings' && rec.uuid &&
                 String(file.meta?.integrity || '') === rec.uuid)
@@ -1293,7 +1298,8 @@ export function parseRegistryKey(registryKey) {
         return { backend: null, source: null, collectionId: '' };
     }
 
-    // Known backends and embedding sources
+    // Known backends and embedding sources ('unknown': a store without chunks
+    // that does not say which provider it is for)
     const knownBackends = ['standard', 'lancedb', 'vectra', 'milvus', 'qdrant'];
     // #13: a hand-written provider list omitted supported providers, so their
     // registry prefixes were never stripped and the collection was addressed by
@@ -1303,10 +1309,10 @@ export function parseRegistryKey(registryKey) {
     const parts = registryKey.split(':');
 
     // New format: backend:source:collectionId (3+ parts)
-    if (parts.length >= 3 && knownBackends.includes(parts[0]) && knownSources.includes(parts[1])) {
+    if (parts.length >= 3 && knownBackends.includes(parts[0]) && (knownSources.includes(parts[1]) || parts[1] === 'unknown')) {
         return {
             backend: parts[0],
-            source: parts[1],
+            source: parts[1] === 'unknown' ? null : parts[1],
             collectionId: parts.slice(2).join(':'),  // Rest is collection ID (may contain colons)
         };
     }

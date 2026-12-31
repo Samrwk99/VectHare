@@ -35,10 +35,10 @@
 /* Pending scene start - pulsing animation */
 .mes_buttons .vecthare-scene-marker-start.vecthare-pending {
     opacity: 1;
-    animation: vecthare-pulse 1.5s ease-in-out infinite;
+    animation: vecthare-marker-pulse 1.5s ease-in-out infinite;
 }
 
-@keyframes vecthare-pulse {
+@keyframes vecthare-marker-pulse {
     0%, 100% {
         filter: brightness(1) drop-shadow(0 0 2px var(--vecthare-warning, #f59e0b));
     }

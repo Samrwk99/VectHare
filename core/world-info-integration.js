@@ -25,7 +25,7 @@ import { parseRegistryKey } from './collection-ids.js';
 import { buildLorebookCollectionId } from './collection-ids.js';
 import { setExtensionPrompt, getCurrentChatId } from '../../../../../script.js';
 import { EXTENSION_PROMPT_TAG } from './constants.js';
-import { buildSearchContext } from './conditional-activation.js';
+import { buildSearchContext, asksForLorebooks, findActiveLorebookEntries } from './conditional-activation.js';
 
 // ============================================================================
 // WORLD INFO ACTIVATION HOOKS
@@ -55,7 +55,7 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
 
     const semanticEntries = [];
     // Lower threshold for hybrid search since RRF fusion produces lower absolute scores
-    const baseThreshold = settings.world_info_threshold || 0.3;
+    const baseThreshold = settings.world_info_threshold ?? 0.3;
     const threshold = settings.hybrid_search_enabled ? baseThreshold * 0.8 : baseThreshold;
     const topK = settings.world_info_top_k || 3;
 
@@ -69,7 +69,7 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
             generationType: 'normal',
             isGroupChat: context.groupId != null,
             currentCharacter: context.name2 || null,
-            activeLorebookEntries: activeEntries.map(e => e.key || e.uid),
+            activeLorebookEntries: await lorebooksIfAsked(context.chat || []),
             currentChatId: getCurrentChatId(),
             currentCharacterId: context.characterId || null
         }
@@ -154,6 +154,12 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
     vhLog(`VectHare: Found ${limitedEntries.length} semantic WI entries to activate` +
         (deduplicatedEntries.length > limitedEntries.length ? ` (capped from ${deduplicatedEntries.length} by Max Entries)` : ''));
     return limitedEntries;
+}
+
+/** VH-158: the active World Info entries, asked only when a lorebook collection's conditions need them. */
+async function lorebooksIfAsked(chat) {
+    const asked = (vecthareState().registry || []).some(id => id.includes('lorebook') && asksForLorebooks(getCollectionMeta(id)?.conditions));
+    return asked ? await findActiveLorebookEntries(chat) : [];
 }
 
 /**

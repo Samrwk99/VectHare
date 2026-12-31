@@ -1,4 +1,5 @@
 import { vhLog } from '../utils/log.js';
+import { getContext } from '../../../../extensions.js';
 import { safePatternTest, riskyRegexReason } from './safe-regex.js';
 /**
  * ============================================================================
@@ -324,6 +325,15 @@ function evaluateMessageCountCondition(rule, context) {
 // ============================================================================
 
 /**
+ * A chunk's links as { target, type: 'hard'|'soft' }: those a group gives it, and those
+ * set in the Chunk Visualizer (stored as chunkLinks: { targetHash, mode: 'force'|'soft' }).
+ */
+export function chunkLinksOf(meta) {
+    return [...(meta?.links || []), ...(meta?.chunkLinks || []).filter(link => link?.targetHash != null)
+        .map(link => ({ target: String(link.targetHash), type: link.mode === 'soft' ? 'soft' : 'hard' }))];
+}
+
+/**
  * Processes chunk links and returns chunks that need to be included/boosted
  *
  * Link types:
@@ -339,45 +349,41 @@ function evaluateMessageCountCondition(rule, context) {
  * @returns {object} { chunks: processedChunks, hardLinkedHashes: Set }
  */
 export function processChunkLinks(chunks, chunkMetadataMap, softBoost = 0.15) {
-    const resultHashes = new Set(chunks.map(c => c.hash));
+    // VH-157: the recall passes a Map (string keys); it was read like a plain object,
+    // so no link and no inclusive group ever did anything.
+    const metaOf = hash => (chunkMetadataMap instanceof Map ? chunkMetadataMap.get(String(hash)) : chunkMetadataMap[hash]);
+    const resultHashes = new Set(chunks.map(c => String(c.hash)));
     const hardLinkedHashes = new Set();
     const softBoosts = new Map(); // hash -> total boost
+    const hardLinksOf = new Map(); // hash -> the chunks it brings along
 
     // First pass: collect all hard links and soft boosts
     for (const chunk of chunks) {
-        const meta = chunkMetadataMap[chunk.hash];
-        if (!meta?.links || meta.links.length === 0) continue;
-
-        for (const link of meta.links) {
-            const targetHash = parseInt(link.target);
-
+        for (const link of chunkLinksOf(metaOf(chunk.hash))) {
+            const target = String(link.target);
             if (link.type === 'hard') {
-                // Hard link: target MUST be included
-                hardLinkedHashes.add(targetHash);
+                hardLinkedHashes.add(target);
+                hardLinksOf.set(String(chunk.hash), [...(hardLinksOf.get(String(chunk.hash)) || []), target]);
             } else if (link.type === 'soft') {
-                // Soft link: accumulate boost for target
-                const currentBoost = softBoosts.get(targetHash) || 0;
-                softBoosts.set(targetHash, currentBoost + softBoost);
+                // Soft links accumulate; a group can have its own boost
+                softBoosts.set(target, (softBoosts.get(target) || 0) + (link.boost ?? softBoost));
             }
         }
     }
 
-    // Second pass: apply soft boosts to existing chunks
+    // Second pass: apply soft boosts to existing chunks, note the hard links
     const processedChunks = chunks.map(chunk => {
-        const boost = softBoosts.get(chunk.hash) || 0;
-        if (boost > 0) {
-            return {
-                ...chunk,
-                score: Math.min(1.0, (chunk.score || 0) + boost),
-                softLinked: true,
-                linkBoost: boost
-            };
-        }
-        return chunk;
+        const boost = softBoosts.get(String(chunk.hash)) || 0;
+        const hardLinks = hardLinksOf.get(String(chunk.hash));
+        return boost > 0 || hardLinks ? {
+            ...chunk,
+            ...(boost > 0 ? { score: Math.min(1.0, (chunk.score || 0) + boost), softLinked: true, linkBoost: boost } : {}),
+            ...(hardLinks ? { hardLinks } : {}),
+        } : chunk;
     });
+    if (softBoosts.size) processedChunks.sort((a, b) => (b.score || 0) - (a.score || 0)); // a boost counts for the ranking
 
-    // Hard-linked chunks that aren't in results need to be fetched separately
-    // Return the hashes so caller can fetch them
+    // Hard-linked chunks that are not among the results
     const missingHardLinks = [...hardLinkedHashes].filter(h => !resultHashes.has(h));
 
     return {
@@ -385,6 +391,21 @@ export function processChunkLinks(chunks, chunkMetadataMap, softBoost = 0.15) {
         hardLinkedHashes: hardLinkedHashes,
         missingHardLinks: missingHardLinks
     };
+}
+
+/**
+ * The best chunks up to a limit, and with them the chunks they are hard-linked to.
+ * @param {object[]} chunks Best first, as processChunkLinks() returned them
+ * @param {number} limit
+ * @returns {Set<object>}
+ */
+export function pickWithHardLinks(chunks, limit) {
+    const byHash = new Map(chunks.map(chunk => [String(chunk.hash), chunk]));
+    const picked = new Set(chunks.slice(0, Math.max(0, limit)));
+    for (const chunk of picked) { // (a Set also visits what is added on the way)
+        for (const target of chunk.hardLinks || []) if (byHash.has(target)) picked.add(byHash.get(target));
+    }
+    return picked;
 }
 
 /**
@@ -396,7 +417,7 @@ export function processChunkLinks(chunks, chunkMetadataMap, softBoost = 0.15) {
  */
 function evaluateScoreThresholdCondition(rule, context) {
     const settings = rule.settings || { threshold: parseFloat(rule.value) || 0.5 };
-    const threshold = settings.threshold || 0.5;
+    const threshold = settings.threshold ?? 0.5;
     const chunkScore = context.currentChunkScore || 0;
 
     const passes = chunkScore >= threshold;
@@ -421,7 +442,7 @@ function evaluateRecencyCondition(rule, context) {
         messagesAgo: parseInt(rule.value) || 50,
         operator: 'gte' // 'gte' = older than X messages ago, 'lte' = newer than X
     };
-    const targetAge = settings.messagesAgo || 50;
+    const targetAge = settings.messagesAgo ?? 50;
     const operator = settings.operator || 'gte';
 
     // Calculate how many messages ago this chunk's source is
@@ -575,7 +596,7 @@ function evaluateEmotionCondition(rule, context) {
     // PATTERN MATCHING (keywords + regex)
     // =========================================================================
     if (detectionMethod !== 'expressions') {
-        const emotionText = context.recentMessages.join(' ');
+        const emotionText = context.recentMessages.slice(-(context.contextWindow || 10)).join(' ');
 
         // Check each target emotion's patterns
         patternsResult = targetEmotions.some(targetEmotion => {
@@ -667,9 +688,9 @@ function evaluateCharacterPresentCondition(rule, context) {
  */
 function evaluateRandomChanceCondition(rule, context) {
     const settings = rule.settings || { probability: parseInt(rule.value) || 50 };
-    const chance = settings.probability || 50;
+    const chance = settings.probability ?? 50; // 0 = never
     const roll = Math.random() * 100;
-    return roll <= chance;
+    return roll < chance;
 }
 
 /**
@@ -729,30 +750,19 @@ function evaluateSwipeCountCondition(rule, context) {
 function evaluateLorebookActiveCondition(rule, context) {
     const settings = rule.settings || { values: [rule.value || ''], matchType: 'any' };
     const targetEntries = settings.values || [];
-    const matchType = settings.matchType || 'any';
     const activeEntries = context.activeLorebookEntries || [];
-
-    if (matchType === 'all') {
-        // All entries must be active
-        return targetEntries.every(target => {
-            const targetLower = target.toLowerCase();
-            return activeEntries.some(entry => {
-                const entryKey = (entry.key || '').toLowerCase();
-                const entryUid = String(entry.uid || '').toLowerCase();
-                return entryKey.includes(targetLower) || entryUid === targetLower;
-            });
+    // The picker stores a lorebook's name, or "name:uid" for one of its entries;
+    // older rules hold a part of an entry's key or its uid.
+    const isActive = target => {
+        const wanted = String(target).toLowerCase();
+        return Boolean(wanted) && activeEntries.some(entry => {
+            const world = String(entry.world ?? '').toLowerCase();
+            const uid = String(entry.uid ?? '').toLowerCase();
+            return (world && (wanted === world || wanted === `${world}:${uid}`)) || uid === wanted ||
+                [].concat(entry.key || []).some(key => String(key).toLowerCase().includes(wanted));
         });
-    } else {
-        // Any entry active (default)
-        return targetEntries.some(target => {
-            const targetLower = target.toLowerCase();
-            return activeEntries.some(entry => {
-                const entryKey = (entry.key || '').toLowerCase();
-                const entryUid = String(entry.uid || '').toLowerCase();
-                return entryKey.includes(targetLower) || entryUid === targetLower;
-            });
-        });
-    }
+    };
+    return (settings.matchType || 'any') === 'all' ? targetEntries.every(isActive) : targetEntries.some(isActive);
 }
 
 /**
@@ -773,6 +783,35 @@ function evaluateIsGroupChatCondition(rule, context) {
 // ============================================================================
 
 /**
+ * VH-158: the Chunk Visualizer stores a rule as { negated, settings: { value } },
+ * the evaluators read `negate` and a field per type. Its rules were therefore
+ * always (or never) true. Brings such a rule into the form used here.
+ */
+export function normalizeConditionRule(rule) {
+    const value = rule?.settings?.value;
+    if (value === undefined && rule?.negated === undefined) return rule;
+    const text = String(value ?? '').trim();
+    const list = text.split(',').map(part => part.trim()).filter(Boolean);
+    const [startTime, endTime] = text.split(/\s*(?:-|–|to)\s*/i);
+    // "100", ">=100", "<20", "=5"
+    const [, sign = '', number] = text.match(/^([><=!]*)\s*(\d+)$/) || [];
+    const count = parseInt(number) || 0;
+    const settings = {
+        pattern: { patterns: text ? [text] : [] },
+        keyword: { patterns: text ? [text] : [] },
+        speaker: { values: list },
+        characterPresent: { values: list },
+        messageCount: sign.startsWith('<') ? { operator: 'lte', count: sign === '<' ? count - 1 : count }
+            : sign.startsWith('=') ? { operator: 'eq', count } : { operator: 'gte', count: sign === '>' ? count + 1 : count },
+        emotion: { values: list.map(part => part.toLowerCase()) },
+        isGroupChat: { isGroup: !/^(false|no|0)$/i.test(text) },
+        timeOfDay: { startTime, endTime },
+        randomChance: Number.isFinite(parseInt(text)) ? { probability: parseInt(text) } : {},
+    }[value === undefined ? null : rule.type] || {};
+    return { ...rule, negate: rule.negate ?? rule.negated === true, settings: { ...settings, ...rule.settings } };
+}
+
+/**
  * Evaluates a single condition rule
  * @param {object} rule Condition rule
  * @param {object} context Search context
@@ -780,6 +819,7 @@ function evaluateIsGroupChatCondition(rule, context) {
  */
 export function evaluateConditionRule(rule, context) {
     let result = false;
+    rule = normalizeConditionRule(rule);
 
     switch (rule.type) {
         // =================================================================
@@ -913,6 +953,8 @@ export function filterChunksByConditions(chunks, baseContext) {
     return filtered;
 }
 
+const MAX_SCAN_DEPTH = 100;
+
 /**
  * Builds search context from current chat state
  * @param {Array} chat Chat messages
@@ -922,7 +964,10 @@ export function filterChunksByConditions(chunks, baseContext) {
  * @returns {object} Search context
  */
 export function buildSearchContext(chat, contextWindow = 10, activeChunks = [], metadata = {}) {
-    const recentMessages = chat.slice(-contextWindow).map(m => m.mes || '');
+    // VH-158: triggers and patterns have their own scan depth (up to 100 messages);
+    // they only ever got as many messages as Query Depth.
+    const scanned = chat.slice(-MAX_SCAN_DEPTH);
+    const recentMessages = scanned.map(m => m.mes || '');
     const lastMessage = chat[chat.length - 1] || {};
     //currentCharacterId: metadata.currentCharacterId || null,
     //currentChatId: metadata.currentChatId || null,
@@ -940,6 +985,8 @@ export function buildSearchContext(chat, contextWindow = 10, activeChunks = [], 
 
     return {
         recentMessages,
+        messageRoles: scanned.map(m => (m.is_user ? 'user' : 'assistant')), // for "Search in: User only"
+        contextWindow,
         lastSpeaker: lastMessage.name || (lastMessage.is_user ? 'User' : 'Character'),
         messageCount: chat.length,
         activeChunks,
@@ -1277,3 +1324,27 @@ export default {
     VALID_EMOTIONS,
     VALID_GENERATION_TYPES
 };
+
+/** Whether a set of conditions asks which lorebook entries are active. */
+export const asksForLorebooks = conditions => conditions?.enabled === true &&
+    (conditions.rules || []).some(rule => rule?.type === 'lorebookActive');
+
+/**
+ * The World Info entries this chat activates right now, by SillyTavern's own scan
+ * (a dry run: nothing is inserted). VectHare runs before SillyTavern's scan for the
+ * same message, so it cannot simply look at the result.
+ * @param {object[]} chat
+ * @returns {Promise<Array<{world: string, uid: number, key: string[]}>>} [] when it cannot be asked
+ */
+export async function findActiveLorebookEntries(chat) {
+    try {
+        const { checkWorldInfo, world_info_include_names } = await import('../../../../world-info.js');
+        if (typeof checkWorldInfo !== 'function') return [];
+        const lines = chat.map(m => (world_info_include_names ? `${m.name}: ${m.mes}` : m.mes)).reverse();
+        const result = await checkWorldInfo(lines, getContext().maxContext || 8192, true);
+        return [...(result?.allActivatedEntries || [])].map(({ world, uid, key }) => ({ world, uid, key }));
+    } catch (error) {
+        console.warn('VectHare Conditions: could not ask which lorebook entries are active:', error?.message || error);
+        return [];
+    }
+}

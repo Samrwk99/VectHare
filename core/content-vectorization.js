@@ -43,7 +43,7 @@ import {
 } from './collection-ids.js';
 import { extractLorebookKeywords, extractTextKeywords, extractChatKeywords, extractBM25Keywords, EXTRACTION_LEVELS, DEFAULT_EXTRACTION_LEVEL, DEFAULT_BASE_WEIGHT } from './keyword-boost.js';
 import { cleanText, cleanMessages } from './text-cleaning.js';
-import { getCleaningPatternsFor, getDefaultCleaningPreset, clampBatchSize } from './collection-defaults.js';
+import { getCleaningPatternsFor, getDefaultCleaningPreset, clampBatchSize, applyNewCollectionSettings, currentOriginChat } from './collection-defaults.js';
 import { progressTracker, describeEffectiveSettings } from '../ui/progress-tracker.js';
 import { extension_settings, getContext } from '../../../../extensions.js';
 import { getStringHash } from '../../../../utils.js';
@@ -87,6 +87,10 @@ export function getContentVectorizerChunkingConfig(contentType, settings) {
         keywordBaseWeight: settings.keywordBaseWeight || 1.5,
     };
 }
+
+let contentBeingWritten = null;
+/** VH-152: the new collection the Content Vectorizer is filling right now, or null (for the Database Browser). */
+export const getContentBeingWritten = () => contentBeingWritten;
 
 /**
  * Main entry point for content vectorization
@@ -182,7 +186,7 @@ export async function vectorizeContent({ contentType, source, settings }) {
         const keepsOwnDecay = hasOwnDecaySettings(binding.collectionId);
         const { vectorizeAll, getSyncBatchSize } = await import('./chat-vectorization.js');
         const result = await vectorizeAll(liveSettings, getSyncBatchSize(liveSettings), true);
-        if (!result?.success) throw new Error('Live chat Sync was stopped or could not complete');
+        if (!result?.success) throw new Error(result?.reason || 'Live chat Sync was stopped or could not complete');
         if (source.content !== getContext()?.chat || String(source.id) !== String(getContext()?.chatId)) {
             throw new Error('The selected chat changed; collection metadata was not updated');
         }
@@ -206,6 +210,7 @@ export async function vectorizeContent({ contentType, source, settings }) {
     }
 
     const sourceName = source.name || source.filename || source.id || contentType;
+    const originChat = currentOriginChat(); // the chat this was started from, even if another is open at the end
     let initialConfig;
     const panelRunId = progressTracker.show(`Vectorizing ${type.label || contentType}`, 4, 'Steps');
     // VH-056: a collection this run created (new id, verified empty before the
@@ -360,13 +365,18 @@ export async function vectorizeContent({ contentType, source, settings }) {
             createdSettings = vecthareSettings;
             // VH-149: if this page closes before the end, the part that was saved is
             // recognised as unfinished afterwards (see the Database Browser).
-            setCollectionMeta(collectionId, { incompleteRun: { at: new Date().toISOString(), reason: 'interrupted' } });
+            // Named and typed from the start, not only when it is complete.
+            setCollectionMeta(collectionId, { contentType, sourceName, scope: settings.scope || 'global',
+                incompleteRun: { at: new Date().toISOString(), reason: 'interrupted' },
+                firstInsertConfig: initialConfig }); // where it is being written, until it is listed
+            contentBeingWritten = collectionId;
             await Promise.race([flushVectHareStore().catch(() => {}), new Promise(resolve => setTimeout(resolve, 2000))]);
         }
 
         // The callback runs after each successfully-written batch. Keep its
         // persistence promise so partial success also records first settings.
         let initialConfigSave = null;
+        let savedInRun = 0;
         const recordFirstWrite = () => {
             if (initiallyEmpty && !initialConfigSave) {
                 initialConfigSave = saveInitialVectorizationConfig(collectionId, initialConfig, vecthareSettings)
@@ -402,9 +412,13 @@ export async function vectorizeContent({ contentType, source, settings }) {
                     progressTracker.setWeightedPercent(3 + 95 * saved / total);
                     progressTracker.updateCurrentItem(`${saved}/${total} chunks saved` +
                         `${embedded > saved ? `, ${embedded} embedded` : ''}`, { log: false });
-                }, null, { initialConfig: initiallyEmpty ? initialConfig : null });
+                }, null, { initialConfig: initiallyEmpty ? initialConfig : null,
+                    onSave: count => {
+                        savedInRun = Math.min(savedInRun + count, hashedChunks.length);
+                        progressTracker.log(`Saved ${count} chunk${count === 1 ? '' : 's'} · ${savedInRun}/${hashedChunks.length} stored`);
+                    } });
                 // The run is over: the marker for a page closed in the middle goes.
-                if (createdByThisRun) setCollectionMeta(collectionId, { incompleteRun: null });
+                if (createdByThisRun) setCollectionMeta(collectionId, { incompleteRun: null, firstInsertConfig: null });
             } finally {
                 if (liveChatSource) endChatCollectionWrite(collectionId);
             }
@@ -446,6 +460,7 @@ export async function vectorizeContent({ contentType, source, settings }) {
                 ? (settings.temporalDecay || getDefaultDecayForType(contentType))
                 : { enabled: false },
         });
+        if (createdByThisRun) applyNewCollectionSettings(collectionId, originChat);
 
         // Register collection in the registry so it's discoverable
         // The registry must match the saved backend/source for later Repair.
@@ -467,6 +482,8 @@ export async function vectorizeContent({ contentType, source, settings }) {
         progressTracker.addError(error.message);
         progressTracker.complete(false, 'Vectorization failed', panelRunId);
         throw error;
+    } finally {
+        contentBeingWritten = null;
     }
 }
 

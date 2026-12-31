@@ -20,7 +20,17 @@ import {
     applyChatCollectionPolicy,
     filterActiveCollections,
     effectiveChunkOverlap,
+    getCollectionMeta,
+    getCollectionDecaySettings,
+    getCollectionLocks,
+    getCollectionCharacterLocks,
+    keepDecayOfExistingCollections,
+    lastCollectionActivity,
+    noteChunksChanged,
+    noteCollectionsUsed,
 } from '../core/collection-metadata.js';
+import { applyNewCollectionSettings } from '../core/collection-defaults.js';
+import { parseRegistryKey } from '../core/collection-ids.js';
 
 describe('collection metadata activation policies', () => {
     beforeEach(() => {
@@ -169,5 +179,82 @@ describe('effective chunk overlap of a recorded collection', () => {
         expect(effectiveChunkOverlap({ chunkOverlap: 80, overlapApplied: true })).toBe(80);
         expect(effectiveChunkOverlap({ chunkOverlap: 0, overlapApplied: true })).toBe(0);
         expect(effectiveChunkOverlap({ chunkOverlap: 'junk', overlapApplied: true })).toBe(0);
+    });
+});
+
+describe('Default Collection Settings (VH-153)', () => {
+    const origin = { owner: { type: 'character', id: 'Seraphina.png' }, chat: 'Chat one' };
+    const group = { owner: { type: 'group', id: '17' }, chat: 'Group chat' };
+    beforeEach(() => {
+        extension_settings.vecthare = { collections: {}, chatCollectionPolicies: {}, registry: [],
+            new_collection_settings: { lockToChat: true, lockToCharacter: true, xmlTag: 'mem', triggerScanDepth: 9 } };
+    });
+
+    it('gives a new collection the choices, with locks from the chat it was created from', () => {
+        applyNewCollectionSettings('lorebook_new', origin);
+        expect(getCollectionLocks('lorebook_new')).toEqual(['Chat one']);
+        expect(getCollectionCharacterLocks('lorebook_new')).toEqual(['Seraphina.png']);
+        expect(getCollectionMeta('lorebook_new')).toMatchObject({ xmlTag: 'mem', triggerScanDepth: 9, lockMode: 'prefer' });
+    });
+
+    it('locks nothing without a chat, and no character in a group chat', () => {
+        applyNewCollectionSettings('lorebook_nowhere', null);
+        expect([...getCollectionLocks('lorebook_nowhere'), ...getCollectionCharacterLocks('lorebook_nowhere')]).toEqual([]);
+        applyNewCollectionSettings('lorebook_group', group);
+        expect(getCollectionLocks('lorebook_group')).toEqual(['Group chat']);
+        expect(getCollectionCharacterLocks('lorebook_group')).toEqual([]);
+    });
+
+    it('happens once, keeps what was set before, and leaves rebuilds alone', () => {
+        setCollectionMeta('lorebook_kept', { xmlTag: 'mine', lockedToChatIds: ['Other chat'] });
+        expect(applyNewCollectionSettings('lorebook_kept', origin)).toBe(true);
+        expect(getCollectionMeta('lorebook_kept').xmlTag).toBe('mine');
+        expect(getCollectionLocks('lorebook_kept')).toEqual(['Other chat']);
+        setCollectionMeta('lorebook_kept', { triggerScanDepth: 5 });
+        expect(applyNewCollectionSettings('lorebook_kept', origin)).toBe(false);
+        expect(getCollectionMeta('lorebook_kept').triggerScanDepth).toBe(5);
+        setCollectionMeta('vecthare_chat_staged', { rebuildFrom: 'vecthare_chat_old' });
+        expect(applyNewCollectionSettings('vecthare_chat_staged', origin)).toBe(false);
+    });
+
+    it('is used in its chat also when that chat takes only selected lorebooks', async () => {
+        setChatCollectionPolicy('Chat one', { mode: 'only_selected' }, origin.owner);
+        applyNewCollectionSettings('lorebook_selected', origin);
+        expect(getChatCollectionPolicy('Chat one', origin.owner).selectedCollections).toEqual(['lorebook_selected']);
+    });
+
+    it('changing the default temporal weighting leaves existing collections as they are', () => {
+        setCollectionMeta('lorebook_old', { type: 'lorebook' }); // follows the default until now
+        const before = getCollectionDecaySettings('lorebook_old');
+        keepDecayOfExistingCollections();
+        extension_settings.vecthare.default_decay_enabled = true;
+        extension_settings.vecthare.new_collection_settings.temporalDecay = { halfLife: 7 };
+        expect(getCollectionDecaySettings('lorebook_old')).toEqual(before);
+        expect(getCollectionDecaySettings('lorebook_unseen')).toMatchObject({ enabled: true, halfLife: 7 });
+    });
+});
+
+describe('order of the Database Browser (VH-152)', () => {
+    beforeEach(() => { extension_settings.vecthare = { collections: {}, chatCollectionPolicies: {} }; });
+
+    it('goes by what happened last: created, changed or used', async () => {
+        const collections = extension_settings.vecthare.collections;
+        collections.lorebook_a = { createdAt: '2026-12-01T00:00:00Z' };
+        collections.lorebook_b = { createdAt: '2026-11-01T00:00:00Z', lastUsed: Date.parse('2026-12-20T00:00:00Z') };
+        collections.lorebook_c = { recordCreatedAt: Date.parse('2026-10-01T00:00:00Z') };
+        const order = () => ['lorebook_a', 'lorebook_b', 'lorebook_c', 'lorebook_unknown']
+            .sort((x, y) => lastCollectionActivity(y) - lastCollectionActivity(x));
+        expect(order()).toEqual(['lorebook_b', 'lorebook_a', 'lorebook_c', 'lorebook_unknown']);
+        noteChunksChanged('lorebook_c');
+        await new Promise(resolve => setTimeout(resolve, 5));
+        expect(order()[0]).toBe('lorebook_c');
+        noteCollectionsUsed(['standard:ollama:lorebook_a']);
+        expect(order()[0]).toBe('lorebook_a');
+        noteChunksChanged('lorebook_removed'); // does not bring back a record
+        expect(collections.lorebook_removed).toBeUndefined();
+    });
+
+    it('knows a store that does not say its provider by its id', () => {
+        expect(parseRegistryKey('qdrant:unknown:vecthare_chat_x')).toEqual({ backend: 'qdrant', source: null, collectionId: 'vecthare_chat_x' });
     });
 });
