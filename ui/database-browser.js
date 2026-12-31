@@ -1306,6 +1306,11 @@ function renderCollectionCard(collection) {
     ? '<span class="vecthare-badge vecthare-badge-muted" title="Made by an older VectHare that did not record its settings. It is searched with the current settings until you re-vectorize it (Vectorize asks before rebuilding).">Needs re-vectorizing</span>'
     : "";
 
+  // VH-149: a document or lorebook whose vectorization did not reach its end.
+  const unfinishedBadge = getCollectionMeta(collection.id)?.incompleteRun
+    ? '<span class="vecthare-badge vecthare-badge-muted" title="Only a part of this content is stored: its vectorization has not finished (it is still running, or it was interrupted). If nothing is running, delete this collection and vectorize the content again.">Not finished</span>'
+    : "";
+
   // What an explicit existence check at the recorded destination established.
   const presence = collection.presence || "unverified";
   // A row with no VectHare marker at all is reported as what it is rather than
@@ -1442,6 +1447,7 @@ function renderCollectionCard(collection) {
                 <div class="vecthare-collection-badges">
                     ${deletedBadge}
                     ${legacyBadge}
+                    ${unfinishedBadge}
                     ${presenceBadge}
                     ${scopeBadge}
                     ${backendBadge}

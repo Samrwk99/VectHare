@@ -1,3 +1,4 @@
+import { requestInsert, readInsertFailure, insertError, storedFrom } from './insert-job.js';
 import { itemMetadata } from './item-metadata.js';
 import { getProviderSpecificParams } from './provider-params.js';
 import { readInitResponse } from './init-response.js';
@@ -254,54 +255,50 @@ export class MilvusBackend extends VectorBackend {
         throw new Error(`[Milvus] The stored hash list of ${collectionId} could not be read completely (update the Similharity plugin). Nothing was changed.`);
     }
 
-    async insertVectorItems(collectionId, items, settings) {
-        if (items.length === 0) return;
+    async insertVectorItems(collectionId, items, settings, control = null) {
+        if (items.length === 0) return null;
 
         const target = this._target(collectionId, settings);
         await this._assertWritable(target);
         const { type, sourceId, logicalId, physical, scopeFilters, tenantId, v2Extra } = target;
 
-        const response = await fetch('/api/plugins/similharity/chunks/insert', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                backend: BACKEND_TYPE,
-                collectionId: physical,
-                ...v2Extra,
-                items: items.map(item => ({
-                    hash: item.hash,
-                    text: item.text,
-                    index: item.index,
-                    vector: item.vector,
-                    metadata: itemMetadata(item)
-                })),
-                source: settings.source || 'transformers',
-                model: getModelFromSettings(settings),
-                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
-                ...getProviderSpecificParams(settings, false),
-                filters: scopeFilters, // Pass multitenancy info
-                tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
-            }),
-        });
+        // 9c: a v2 insert says where the vectors went; record it once.
+        const recordWhere = async location => {
+            if (!target.storage?.v2 || typeof location?.physical !== 'string') return;
+            const locator = locatorForPhysical(logicalId, BACKEND_TYPE, location.physical, location.dim ?? null);
+            if (!locator) return;
+            const { recordStorageLocator } = await import('../core/collection-metadata.js');
+            recordStorageLocator(logicalId, locator);
+        };
+
+        const response = await requestInsert({
+            backend: BACKEND_TYPE,
+            collectionId: physical,
+            ...v2Extra,
+            items: items.map(item => ({
+                hash: item.hash,
+                text: item.text,
+                index: item.index,
+                vector: item.vector,
+                metadata: itemMetadata(item)
+            })),
+            source: settings.source || 'transformers',
+            model: getModelFromSettings(settings),
+            // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+            ...getProviderSpecificParams(settings, false),
+            filters: scopeFilters, // Pass multitenancy info
+            tenantCollectionId: tenantId, // plugin derives the scope from this (client filters are not trusted)
+        }, control);
 
         if (!response.ok) {
-            const errorBody = await response.text().catch(() => 'No response body');
-            throw new Error(`[Milvus] Failed to insert ${items.length} vectors into ${collectionId} (type: ${type}, sourceId: ${sourceId}): ${response.status} ${response.statusText} - ${errorBody}`);
+            const failure = await readInsertFailure(response);
+            await recordWhere(failure.storage);
+            throw insertError(new Error(`[Milvus] Failed to insert ${items.length} vectors into ${collectionId} (type: ${type}, sourceId: ${sourceId}): ${response.status} ${response.statusText} - ${failure.text}`), failure, response);
         }
 
-        // 9c: a v2 insert says where the vectors went; record it once.
-        if (target.storage?.v2) {
-            const result = await response.json().catch(() => null);
-            const location = result?.storage;
-            if (location && typeof location.physical === 'string') {
-                const locator = locatorForPhysical(logicalId, BACKEND_TYPE, location.physical, location.dim ?? null);
-                if (locator) {
-                    const { recordStorageLocator } = await import('../core/collection-metadata.js');
-                    recordStorageLocator(logicalId, locator);
-                }
-            }
-        }
-        vhLog(`VectHare Milvus: Inserted ${items.length} vectors (type: ${type}, sourceId: ${sourceId})`);
+        const result = await response.json().catch(() => null);
+        await recordWhere(result?.storage);
+        return { stored: storedFrom(result), cancelled: result?.cancelled === true };
     }
 
     async deleteVectorItems(collectionId, hashes, settings) {

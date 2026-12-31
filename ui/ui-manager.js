@@ -580,7 +580,7 @@ export function renderSettings(containerId, settings, callbacks) {
                                 <small>Insert Batch Size: <span id="vecthare_insert_batch_size_value">50</span></small>
                             </label>
                             <input type="range" id="vecthare_insert_batch_size" class="vecthare-slider" min="1" max="100" step="1" />
-                            <small class="vecthare_hint">Chunks per embedding request (1–100). Lower it if your embedding server rejects large requests.</small>
+                            <small class="vecthare_hint">Chunks per batch (1–100). Lower it if your embedding server is slow or rejects large requests. A change during a run applies to the next batch.</small>
 
                             <label class="checkbox_label" style="margin-top: 16px;">
                                 <input type="checkbox" id="vecthare_debug_logging" />

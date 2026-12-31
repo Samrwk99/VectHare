@@ -1,3 +1,4 @@
+import { requestInsert, readInsertFailure, insertError, storedFrom } from './insert-job.js';
 import { itemMetadata } from './item-metadata.js';
 import { getProviderSpecificParams } from './provider-params.js';
 import { vhLog } from '../utils/log.js';
@@ -126,36 +127,33 @@ export class LanceDBBackend extends VectorBackend {
         throw new Error(`[LanceDB] The stored hash list of ${collectionId} could not be read completely (update the Similharity plugin). Nothing was changed.`);
     }
 
-    async insertVectorItems(collectionId, items, settings) {
-        if (items.length === 0) return;
+    async insertVectorItems(collectionId, items, settings, control = null) {
+        if (items.length === 0) return null;
 
         const actualCollectionId = this._stripRegistryPrefix(collectionId);
-        const response = await fetch('/api/plugins/similharity/chunks/insert', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                backend: BACKEND_TYPE,
-                collectionId: actualCollectionId,
-                items: items.map(item => ({
-                    hash: item.hash,
-                    text: item.text,
-                    index: item.index,
-                    vector: item.vector,
-                    metadata: itemMetadata(item),
-                })),
-                source: settings.source || 'transformers',
-                model: getModelFromSettings(settings),
-                // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
-                ...getProviderSpecificParams(settings, false),
-            }),
-        });
+        const response = await requestInsert({
+            backend: BACKEND_TYPE,
+            collectionId: actualCollectionId,
+            items: items.map(item => ({
+                hash: item.hash,
+                text: item.text,
+                index: item.index,
+                vector: item.vector,
+                metadata: itemMetadata(item),
+            })),
+            source: settings.source || 'transformers',
+            model: getModelFromSettings(settings),
+            // VH-143: the provider's own settings (endpoint, llama.cpp max tokens...)
+            ...getProviderSpecificParams(settings, false),
+        }, control);
 
         if (!response.ok) {
-            const errorBody = await response.text().catch(() => 'No response body');
-            throw new Error(`[LanceDB] Failed to insert ${items.length} vectors into ${collectionId}: ${response.status} ${response.statusText} - ${errorBody}`);
+            const failure = await readInsertFailure(response);
+            throw insertError(new Error(`[LanceDB] Failed to insert ${items.length} vectors into ${collectionId}: ${response.status} ${response.statusText} - ${failure.text}`), failure, response);
         }
 
-        vhLog(`VectHare LanceDB: Inserted ${items.length} vectors into ${collectionId}`);
+        const result = await response.json().catch(() => null);
+        return { stored: storedFrom(result), cancelled: result?.cancelled === true };
     }
 
     async deleteVectorItems(collectionId, hashes, settings) {

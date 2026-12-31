@@ -43,10 +43,11 @@ import {
     requiresUrl,
     getUrlProviders
 } from './providers.js';
+import { insertJobsSupported } from '../backends/insert-job.js';
 import { applyKeywordBoosts, getOverfetchAmount } from './keyword-boost.js';
 import { applyBM25Scoring } from './bm25-scorer.js';
 import { hybridSearch } from './hybrid-search.js';
-import { resolveCollectionOperationSettings, snapshotCollectionOperationSettings,
+import { resolveCollectionOperationSettings, snapshotCollectionOperationSettings, buildInitialConfigRequest,
     createInitialVectorizationConfig, readInitialVectorizationConfig,
     assertCollectionOperationSettingsStable,
     noteCollectionHashClaims, forgetCollectionHashClaims, hasSharedChunkRecords,
@@ -375,21 +376,6 @@ class DynamicRateLimiter {
 
 // Global rate limiter instance
 const dynamicRateLimiter = new DynamicRateLimiter();
-
-/**
- * Helper to batch array into chunks
- * @template T
- * @param {T[]} array
- * @param {number} size
- * @returns {T[][]}
- */
-function chunkArray(array, size) {
-    const chunks = [];
-    for (let i = 0; i < array.length; i += size) {
-        chunks.push(array.slice(i, i + size));
-    }
-    return chunks;
-}
 
 // Retry configuration for transient failures (matches AsyncUtils.retry signature)
 /**
@@ -1090,16 +1076,30 @@ const MILVUS_TEXT_MAX = 65535;
 const milvusTooLongNoted = new Set();
 
 /**
- * Inserts vector items into a collection
- * Handles batching and rate limiting.
- * For client-side embedding sources (webllm, koboldcpp, bananabread), generates embeddings first.
+ * Embeds and stores items in the backend.
+ *
+ * VH-149: with a plugin that has insert jobs, everything reported here (the
+ * progress, the result, an error's `stored`) counts only chunks the plugin has
+ * confirmed as saved, and ending early keeps what is done.
+ *
  * @param {string} collectionId - The collection to insert into
- * @param {{ hash: number, text: string }[]} items - The items to insert
+ * @param {object[]} items - The items to insert
  * @param {object} settings VectHare settings object
- * @param {Function} onProgress - Optional callback (embedded, total) => void for progress updates
- * @returns {Promise<void>}
+ * @param {Function} onProgress - Optional (saved, total, phase, embedded) => void
+ * @param {AbortSignal|null} abortSignal Stop
+ * @param {object} [options]
+ * @param {() => boolean} [options.shouldStop] Asked while working: true ends the insert
+ *   after the text in progress. The caller gets a normal result with cancelled: true.
+ *   Without it an aborted signal does the same, and ends in an AbortError if anything is left.
+ * @param {object|null} [options.initialConfig] First-vectorization settings of a new
+ *   collection, saved by the plugin together with the first chunks.
+ * @returns {Promise<{stored: string[], skipped: string[], cancelled: boolean}>}
+ *   stored: hashes written; skipped: hashes that can never be stored (said once to the user).
+ *   A thrown error carries `stored` too, and `failedHash` when one text was refused.
  */
-export async function insertVectorItems(collectionId, items, settings, onProgress = null, abortSignal = null) {
+export async function insertVectorItems(collectionId, items, settings, onProgress = null, abortSignal = null,
+    { shouldStop = null, initialConfig = null } = {}) {
+    const given = items;
     assertVectHareCollectionForWrite(collectionId);
     // 9b: saved settings found in more than one place -> no writes.
     assertNoStorageConflict(collectionId, settings?.vector_backend);
@@ -1134,7 +1134,7 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
                 toastr.warning(`${fresh.length} message chunk(s) are longer than Milvus can store (${MILVUS_TEXT_MAX} characters) and are not kept as memories. ` +
                     'Shorten those messages or use a smaller chunk size; everything else is stored.', 'VectHare', { timeOut: 15000 });
             }
-            if (!items.length) return;
+            if (!items.length) return { stored: [], skipped: given.map(item => String(item?.hash)), cancelled: false };
         }
     }
     // C13 (detect only): two different texts with the same hash cannot both be
@@ -1195,6 +1195,63 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
     // Sources that require client-side embedding generation
     const clientSideEmbeddingSources = ['webllm', 'koboldcpp', 'bananabread'];
 
+    // The Standard backend without the plugin writes through SillyTavern itself.
+    const jobs = backend.pluginAvailable !== false && await insertJobsSupported();
+    const wantsStop = shouldStop || (() => abortSignal?.aborted === true);
+    const wanted = new Set(items.map(item => String(item?.hash)));
+    const skipped = [...new Set(given.map(item => String(item?.hash)))].filter(hash => !wanted.has(hash));
+    const stored = new Set();
+    const total = items.length;
+    let cancelled = false;
+    const report = (phase, saved = stored.size, embedded = saved) =>
+        onProgress?.(Math.min(saved, total), total, phase, Math.min(embedded, total));
+    const noteStored = hashes => {
+        const before = stored.size;
+        for (const hash of hashes) if (wanted.has(String(hash))) stored.add(String(hash));
+        if (stored.size > before) notifyDatabaseChanged(collectionId);
+    };
+
+    /** Writes one batch (with vectors or without); retries only what is not saved yet. */
+    const writeBatch = async (batch, label) => {
+        let todo = batch;
+        let attempts = 0;
+        await AsyncUtils.retry(async () => {
+            if (!todo.length) return;
+            const before = stored.size;
+            const control = {
+                logicalId: parseRegistryKey(collectionId).collectionId || collectionId,
+                shouldStop: wantsStop,
+                initialConfig: initialConfig && buildInitialConfigRequest(collectionId, initialConfig, settings),
+                retry: attempts++ > 0,
+                onProgress: (saved, _total, embedded) => {
+                    if (saved > 0) notifyDatabaseChanged(collectionId);
+                    report('Embedding and saving', before + saved, before + embedded);
+                },
+            };
+            // R17: timeout-bounded + abortable. With insert jobs the request watches
+            // itself: it ends when nothing moves, not because the batch is long.
+            const send = () => jobs ? backend.insertVectorItems(collectionId, todo, settings, control)
+                : withOpGuard(() => backend.insertVectorItems(collectionId, todo, settings), abortSignal, label);
+            try {
+                // #45: each attempt (including retries) takes its own rate-limit
+                // slot - a retry is another provider call.
+                const result = await (effectiveRateLimitCalls(settings) > 0 && !todo[0].vector
+                    ? dynamicRateLimiter.execute(send, settings) : send());
+                noteStored(Array.isArray(result?.stored) ? result.stored : todo.map(item => item.hash));
+                if (result?.cancelled) {
+                    todo = todo.filter(item => !stored.has(String(item.hash)));
+                    if (wantsStop() || !todo.length) { cancelled = todo.length > 0; return; }
+                    // Ended by a dropped connection, not by us: go on with the rest.
+                    throw Object.assign(new Error('The connection dropped during the insert'), { status: 503 });
+                }
+            } catch (error) {
+                if (Array.isArray(error?.stored)) noteStored(error.stored);
+                todo = todo.filter(item => !stored.has(String(item.hash)));
+                throw error;
+            }
+        }, RETRY_CONFIG);
+    };
+
     try {
         // If source requires client-side embeddings, use streaming approach
         if (clientSideEmbeddingSources.includes(settings.source)) {
@@ -1207,164 +1264,105 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
                 return typeof text === 'string' && text.trim().length > 0 ? text : ' ';
             });
 
-            // Use streaming embedding generation with immediate writes
-            await streamEmbeddingsAndWrite(backend, collectionId, items, textStrings, settings, onProgress,
-                abortSignal, assertSameEmbeddingIdentity);
+            await streamEmbeddingsAndWrite({ items, textStrings, settings, abortSignal, writeBatch, report, wantsStop,
+                assertSameEmbeddingIdentity, isCancelled: () => cancelled, cancel: () => { cancelled = true; } });
         } else {
-            // Server-side embeddings - backend handles everything
-            // VEC-6: Use configurable batch size for optimized bulk inserts
-            // Keep the one-item cap for Transformers; Ollama uses the configured batch size.
-            const smallBatchProviders = ['transformers'];
-            const configuredBatchSize = settings.insert_batch_size || 50;
-            const BATCH_SIZE = smallBatchProviders.includes(settings.source) ? 1 : configuredBatchSize;
-            const batches = chunkArray(items, BATCH_SIZE);
-
-            const hasRateLimit = effectiveRateLimitCalls(settings) > 0;
-            vhLog(`VectHare: Processing ${items.length} items in ${batches.length} batch(es) of up to ${BATCH_SIZE}${hasRateLimit ? ` with rate limit (Max ${settings.rate_limit_calls} calls / ${settings.rate_limit_interval}s)` : ''}`);
-
-            for (let i = 0; i < batches.length; i++) {
+            // Server-side embeddings: the backend embeds and writes.
+            // Keep the one-item cap for Transformers; the rest use the configured
+            // batch size, read again before each batch so a change applies to the next one.
+            const batchSize = liveInsertBatchSize(settings);
+            for (let at = 0; at < items.length && !cancelled;) {
+                if (shouldStop?.()) { cancelled = true; break; }
                 assertSameEmbeddingIdentity();
-                const processBatch = async () => {
-                    await AsyncUtils.retry(async () => {
-                        // R17: timeout-bounded + abortable (was a bare unbounded fetch)
-                        // #45: each attempt (including retries) takes its own
-                        // rate-limit slot - a retry is another provider call.
-                        const attempt = () => withOpGuard(
-                            () => backend.insertVectorItems(collectionId, batches[i], settings),
-                            abortSignal,
-                            'Batch insert'
-                        );
-                        await (hasRateLimit ? dynamicRateLimiter.execute(attempt, settings) : attempt());
-                    }, RETRY_CONFIG);
-                };
-
-                // R13: abortable - Stop cancels the wait instantly. For server-side
-                // sources the detached request may still complete server-side and
-                // write a valid chunk, which the next sync's hash diff reconciles.
-                await makeAbortable(processBatch(), abortSignal);
-
-                notifyDatabaseChanged(collectionId);
-                if (onProgress) {
-                    const embeddedCount = (i + 1) * BATCH_SIZE;
-                    const actualEmbedded = Math.min(embeddedCount, items.length);
-                    // #34: this provider embeds and writes in one request, so
-                    // there is no separate phase to report.
-                    onProgress(actualEmbedded, items.length, 'Embedding and writing');
-                }
+                const batch = items.slice(at, at + (settings.source === 'transformers' ? 1 : batchSize()));
+                // An older plugin cannot be asked to end: Stop leaves the request, as before.
+                await (jobs ? writeBatch(batch, 'Batch insert') : makeAbortable(writeBatch(batch, 'Batch insert'), abortSignal));
+                at += batch.length;
+                report('Embedding and saving');
             }
         }
 
         // VEC-18: Record successful insert operation
-        recordInsert(settings?.vector_backend || 'standard', items.length);
+        recordInsert(settings?.vector_backend || 'standard', stored.size);
     } catch (error) {
-        // VEC-18: Record error
-        recordError(settings?.vector_backend || 'standard', error);
+        // VEC-18: Record error (a Stop is not one)
+        if (!isAbortError(error)) recordError(settings?.vector_backend || 'standard', error);
+        try { error.stored = [...stored]; } catch { /* a frozen error */ }
         throw error;
     }
+    if (cancelled && !shouldStop) {
+        const error = new DOMException('Aborted by user (Stop)', 'AbortError');
+        error.stored = [...stored];
+        throw error;
+    }
+    return { stored: [...stored], skipped, cancelled };
 }
 
 /**
- * Stream embeddings and write to database as batches complete
- * @param {object} backend - The backend instance
- * @param {string} collectionId - Collection ID
- * @param {Array} items - Original items
- * @param {string[]} textStrings - Text strings extracted from items
- * @param {object} settings - Settings object
- * @param {Function} onProgress - Progress callback
+ * The Insert Batch Size to use now. A run works on a copy of the settings; when
+ * the user moves the slider during it, the next batch uses the new value.
  */
-async function streamEmbeddingsAndWrite(backend, collectionId, items, textStrings, settings, onProgress,
-    abortSignal = null, assertSameEmbeddingIdentity = null) {
-    // VEC-6: Use configurable batch size for optimized bulk inserts
-    const EMBEDDING_BATCH_SIZE = settings.insert_batch_size || 50;
-    let totalProcessed = 0;
-    const totalBatches = Math.ceil(textStrings.length / EMBEDDING_BATCH_SIZE);
+export function liveInsertBatchSize(settings) {
+    const started = extension_settings?.vecthare?.insert_batch_size;
+    const own = Number(settings.insert_batch_size) || 50;
+    return () => {
+        const now = extension_settings?.vecthare?.insert_batch_size;
+        return Math.max(1, now !== started ? Number(now) || 50 : own);
+    };
+}
 
-    vhLog(`VectHare: Streaming ${items.length} items in ${totalBatches} batch(es) of up to ${EMBEDDING_BATCH_SIZE}`);
+/**
+ * Sources whose embeddings are made from the browser: embeds and writes step by step.
+ * The Insert Batch Size is the largest step. A step starts small and doubles while
+ * it stays quick, so a slow server saves (and reports) every few seconds instead of
+ * holding a whole batch, and a fast one still gets full batches.
+ */
+async function streamEmbeddingsAndWrite({ items, textStrings, settings, abortSignal, writeBatch, report, wantsStop,
+    assertSameEmbeddingIdentity, isCancelled, cancel }) {
+    const largest = liveInsertBatchSize(settings);
+    let step = 8;
+    for (let at = 0; at < items.length && !isCancelled();) {
+        if (wantsStop()) return cancel();
+        assertSameEmbeddingIdentity(); // #21: same embedding space for the whole run
+        const size = Math.min(step, largest());
+        const texts = textStrings.slice(at, at + size);
+        const batch = items.slice(at, at + size);
+        const startedAt = Date.now();
+        // #34: embedding and writing really are separate steps here.
+        report('Embedding');
 
-    // Process embeddings in batches
-    for (let i = 0; i < textStrings.length; i += EMBEDDING_BATCH_SIZE) {
-        const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textStrings.length);
-        const batchTextStrings = textStrings.slice(i, batchEnd);
-        const batchItems = items.slice(i, batchEnd);
-        const batchNum = Math.floor(i / EMBEDDING_BATCH_SIZE) + 1;
-        assertSameEmbeddingIdentity?.(); // #21: same embedding space for the whole run
-
-        vhLog(`VectHare: Embedding batch ${batchNum}/${totalBatches} (items ${i + 1}-${batchEnd})`);
-        // #34: the phase is reported by whoever performs it, not guessed from a
-        // percentage. Here embedding and writing really are separate steps.
-        onProgress?.(totalProcessed, items.length, 'Embedding');
-
-        // Generate this batch once; provider/back-end retries are handled downstream.
-        let additionalArgs;
+        // Provider retries are handled downstream.
+        let embeddings;
         try {
             // R13: abortable - Stop cancels client-side embedding work instantly.
-            additionalArgs = await makeAbortable(
-                getAdditionalArgs(batchTextStrings, settings, null, abortSignal), abortSignal);
+            ({ embeddings } = await makeAbortable(getAdditionalArgs(texts, settings, null, abortSignal), abortSignal));
         } catch (error) {
             if (isAbortError(error)) throw error; // R13: propagate verbatim, no wrapping
-            throw new Error(`VectHare: Failed to generate embeddings for batch ${batchNum} after retries: ${error.message}`);
+            throw new Error(`VectHare: Failed to generate embeddings after retries: ${error.message}`);
+        }
+        if (!embeddings) throw new Error(`VectHare: No embeddings returned from ${settings.source}`);
+        const unusable = batch.filter((item, j) => {
+            const vector = embeddings[texts[j]];
+            if (!Array.isArray(vector) || !vector.length ||
+                !vector.every(value => typeof value === 'number' && !isNaN(value))) return true;
+            item.vector = vector;
+            return false;
+        });
+        if (unusable.length) {
+            throw new Error(`VectHare: Failed to generate embeddings for ${settings.source} - ${unusable.length} of ${batch.length} texts got no usable vector`);
         }
 
-        if (!additionalArgs.embeddings) {
-            throw new Error(`VectHare: No embeddings returned from ${settings.source} for batch ${batchNum}`);
-        }
-
-        // Attach embeddings to items and validate
-        let missingEmbeddings = 0;
-        const itemsToWrite = [];
-
-        for (let j = 0; j < batchItems.length; j++) {
-            const text = batchTextStrings[j];
-            const embedding = additionalArgs.embeddings[text];
-
-            if (embedding && Array.isArray(embedding) && embedding.length > 0) {
-                // Validate embedding values
-                const isValidEmbedding = embedding.every(val => typeof val === 'number' && !isNaN(val));
-                if (!isValidEmbedding) {
-                    console.error(`VectHare: Invalid embedding values for item ${i + j}:`, embedding.slice(0, 5));
-                    missingEmbeddings++;
-                    continue;
-                }
-                batchItems[j].vector = embedding;
-                itemsToWrite.push(batchItems[j]);
-            } else {
-                missingEmbeddings++;
-                console.warn(`VectHare: No embedding found for item ${i + j}, text: "${text.substring(0, 50)}..."`);
-            }
-        }
-
-        if (missingEmbeddings > 0) {
-            throw new Error(`VectHare: Failed to generate embeddings for ${settings.source} - ${missingEmbeddings} items missing in batch`);
-        }
-
-        // VEC-6: Write batch to database with retry logic
-        vhLog(`VectHare: Writing batch ${batchNum} to database (${itemsToWrite.length} items)`);
-        onProgress?.(totalProcessed, items.length, 'Writing to database');
+        report('Saving');
         try {
-            // R13: abortable. R17: also timeout-bounded (was unbounded).
-            await makeAbortable(AsyncUtils.retry(async () => {
-                await withOpGuard(
-                    () => backend.insertVectorItems(collectionId, itemsToWrite, settings),
-                    abortSignal,
-                    'Streamed batch write'
-                );
-            }, RETRY_CONFIG), abortSignal);
+            await writeBatch(batch, 'Streamed batch write');
         } catch (error) {
-            if (isAbortError(error)) throw error; // R13: propagate verbatim, no wrapping
-            throw new Error(`VectHare: Failed to write batch ${batchNum} to database after retries: ${error.message}`);
+            if (isAbortError(error) || error?.code === 'VH_CONNECTION_LOST') throw error;
+            throw new Error(`VectHare: Failed to write to the database after retries: ${error.message}`);
         }
-
-        totalProcessed += itemsToWrite.length;
-        notifyDatabaseChanged(collectionId);
-
-        // Update progress
-        if (onProgress) {
-            vhLog(`[Core Vector API] Streamed ${totalProcessed}/${items.length} (${Math.round((totalProcessed / items.length) * 100)}%)`);
-            onProgress(totalProcessed, items.length, 'Written');
-        }
+        at += batch.length;
+        report('Saved');
+        if (batch.length >= step && Date.now() - startedAt < 3000) step *= 2;
     }
-
-    vhLog(`VectHare: Completed streaming ${totalProcessed} items to database`);
 }
 
 /**

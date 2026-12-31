@@ -686,6 +686,31 @@ export function createInitialVectorizationConfig(settings, chunking) {
 }
 
 /**
+ * VH-149: the same record as saveInitialVectorizationConfig() writes, to send
+ * along with a new collection's first insert. The plugin saves it right after
+ * the first chunks, so nothing on this side can come between the two. For the
+ * newer shared layouts the plugin fills in the store it chose.
+ * @returns {object|null}
+ */
+export function buildInitialConfigRequest(collectionId, snapshot, settings) {
+    if (!collectionId || !snapshot || !settings) return null;
+    const logicalId = parseRegistryKey(collectionId).collectionId || collectionId;
+    const backend = snapshot.storage?.backend || settings.vector_backend || 'standard';
+    const source = snapshot.embedding?.provider || settings.source || 'transformers';
+    const modelField = getModelField(source);
+    return {
+        backend, collectionId: logicalId, source, model: modelField ? (settings[modelField] || '') : '', snapshot,
+        ...(snapshot.storage?.layout ? {} : { physicalCollectionId: legacyPhysicalId(backend, snapshot, logicalId) }),
+    };
+}
+
+/** Where the older layouts keep a collection. */
+function legacyPhysicalId(backend, snapshot, logicalId) {
+    return backend === 'qdrant' && snapshot.storage?.multitenancy
+        ? QDRANT_LEGACY_MT : backend === 'milvus' ? MILVUS_LEGACY_SHARED : logicalId;
+}
+
+/**
  * Write a first-vectorization record into the vector backend itself.
  * Never put this record into extension_settings (a settings-only backup must
  * not be mistaken for a database collection backup).
@@ -713,8 +738,7 @@ export async function saveInitialVectorizationConfig(collectionId, snapshot, set
         }
         physicalCollectionId = recorded.physical;
     } else {
-        physicalCollectionId = backend === 'qdrant' && snapshot.storage?.multitenancy
-            ? QDRANT_LEGACY_MT : backend === 'milvus' ? MILVUS_LEGACY_SHARED : logicalId;
+        physicalCollectionId = legacyPhysicalId(backend, snapshot, logicalId);
         // 9b: a collection with a locator keeps its saved settings where its
         // locator says. A snapshot describing another place is never written.
         if (recorded && recorded.backend === normalizeBackend(backend) && recorded.physical !== physicalCollectionId) {
@@ -1551,7 +1575,9 @@ export async function resolveCollectionOperationSettings(collectionId, currentSe
             throw error;
         }
     }
-    const saved = options.ragCache
+    // `savedConfig`: a configuration not (yet) in the store, to see what an
+    // operation with it would use (recovering an interrupted first insert).
+    const saved = options.savedConfig ? { status: 'valid', config: options.savedConfig } : options.ragCache
         ? await readSavedConfigForRag(collectionId, currentSettings)
         : await readInitialVectorizationConfig(collectionId, currentSettings,
             options.signal ? { signal: options.signal } : {});

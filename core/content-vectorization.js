@@ -1,4 +1,5 @@
 import { acquireLease } from './leases.js';
+import { flushVectHareStore } from './vecthare-store.js';
 import { vhLog } from '../utils/log.js';
 /**
  * ============================================================================
@@ -264,6 +265,7 @@ export async function vectorizeContent({ contentType, source, settings }) {
             getContentVectorizerChunkingConfig(contentType, settings));
 
         // Step 1: Resolve source
+        progressTracker.setWeightedPercent(1);
         progressTracker.updateProgress(1, 'Loading content...');
         const rawContent = await resolveSource(contentType, source);
 
@@ -277,6 +279,7 @@ export async function vectorizeContent({ contentType, source, settings }) {
             batchSize: (settings.strategy || type.defaultStrategy) === 'message_batch' ? clampBatchSize(settings.batchSize) : 4,
         };
         // Step 2: Prepare and chunk
+        progressTracker.setWeightedPercent(2);
         progressTracker.updateProgress(2, 'Chunking content...');
         const preparedContent = await prepareContent(contentType, rawContent, settings);
         const chunks = await chunkText(preparedContent.text || preparedContent, chunkOptions);
@@ -294,6 +297,7 @@ export async function vectorizeContent({ contentType, source, settings }) {
         progressTracker.updateChunks(chunks.length);
 
         // Step 3: Enrich and hash
+        progressTracker.setWeightedPercent(3);
         progressTracker.updateProgress(3, 'Processing chunks...');
         // Get full extension settings for keyword extraction (includes custom_stopwords)
         const enrichedChunks = enrichChunks(chunks, contentType, source, settings, preparedContent, vecthareSettings);
@@ -320,7 +324,9 @@ export async function vectorizeContent({ contentType, source, settings }) {
         }
 
         // Step 4: Insert into vector store (streaming: embed + write together)
-        progressTracker.stats.embeddingBasePercent = Math.round(3 / progressTracker.stats.totalItems * 100);
+        // Embedding is nearly all of the time, so it is nearly all of the bar (it
+        // used to start at 75%). This only switches the counter to chunks.
+        progressTracker.stats.embeddingBasePercent = 3;
         progressTracker.updateProgress(3, 'Embedding and saving chunks...');
 
         // Ensure backend is initialized and healthy before attempting inserts.
@@ -352,6 +358,10 @@ export async function vectorizeContent({ contentType, source, settings }) {
         if (!liveChatSource && initiallyEmpty) {
             createdByThisRun = collectionId;
             createdSettings = vecthareSettings;
+            // VH-149: if this page closes before the end, the part that was saved is
+            // recognised as unfinished afterwards (see the Database Browser).
+            setCollectionMeta(collectionId, { incompleteRun: { at: new Date().toISOString(), reason: 'interrupted' } });
+            await Promise.race([flushVectHareStore().catch(() => {}), new Promise(resolve => setTimeout(resolve, 2000))]);
         }
 
         // The callback runs after each successfully-written batch. Keep its
@@ -383,17 +393,18 @@ export async function vectorizeContent({ contentType, source, settings }) {
             }
             try {
                 if (liveChatSource) recordChatStore(collectionId, vecthareSettings);
-                await insertVectorItems(collectionId, hashedChunks, vecthareSettings, (embedded, total) => {
-            // Insert progress is reported after a successful backend write. Record
-            // the original settings even if a later batch fails or is stopped.
-            if (embedded > 0) recordFirstWrite();
-            // Update progress with streaming count
-            vhLog(`[Content Vectorization] Processing progress callback: ${embedded}/${total}`);
-            progressTracker.updateEmbeddingProgress(embedded, total);
-
-            // Streaming approach: embedding and writing happen together
-            progressTracker.updateCurrentItem(`Processing: ${embedded}/${total} chunks (${total - embedded} remaining)`);
-                });
+                await insertVectorItems(collectionId, hashedChunks, vecthareSettings, (saved, total, phase, embedded) => {
+                    // Only chunks the database holds are counted. The original
+                    // settings are recorded with the first ones, even if a later
+                    // batch fails or is stopped.
+                    if (saved > 0) recordFirstWrite();
+                    if (saved !== progressTracker.stats.embeddedChunks) progressTracker.updateEmbeddingProgress(saved, total);
+                    progressTracker.setWeightedPercent(3 + 95 * saved / total);
+                    progressTracker.updateCurrentItem(`${saved}/${total} chunks saved` +
+                        `${embedded > saved ? `, ${embedded} embedded` : ''}`, { log: false });
+                }, null, { initialConfig: initiallyEmpty ? initialConfig : null });
+                // The run is over: the marker for a page closed in the middle goes.
+                if (createdByThisRun) setCollectionMeta(collectionId, { incompleteRun: null });
             } finally {
                 if (liveChatSource) endChatCollectionWrite(collectionId);
             }
