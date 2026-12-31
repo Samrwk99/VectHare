@@ -450,9 +450,6 @@ export function extractTextKeywords(text, options = {}) {
         }
     }
 
-    if (result.length > 0) {
-        console.debug(`[VectHare Keyword Extraction] Extracted text keywords (${level} level): [${result.map(k => `${k.text}(${k.weight.toFixed(2)}x, freq:${k.frequency})`).join(', ')}] from: "${text.substring(0, 80)}${text.length > 80 ? '...' : ''}"`);
-    }
 
     return result;
 }
@@ -508,9 +505,6 @@ export function extractChatKeywords(text, options = {}) {
         if (keywords.length >= maxKeywords) break;
     }
 
-    if (keywords.length > 0) {
-        console.debug(`[VectHare Keyword Extraction] Extracted chat keywords: [${keywords.map(k => `${k.text}(${k.weight.toFixed(2)}x)`).join(', ')}] from text: "${text.substring(0, 80)}${text.length > 80 ? '...' : ''}"`);
-    }
 
     return keywords;
 }
@@ -666,9 +660,6 @@ export function extractBM25Keywords(text, options = {}) {
         tfidf: w.tfidf
     }));
 
-    if (keywords.length > 0) {
-        console.debug(`[VectHare BM25 Keywords] Level=${level}, scanned ${scanText.length}/${text.length} chars, ${sentences.length} sentences → [${keywords.map(k => `${k.text}(${k.weight.toFixed(2)}x)`).join(', ')}]`);
-    }
 
     return keywords;
 }
@@ -874,10 +865,6 @@ export function extractSmartKeywords(text, options = {}) {
         tfidf: data.tfidf
     }));
 
-    if (keywords.length > 0) {
-        const entityCount = keywords.filter(k => k.isEntity).length;
-        console.debug(`[VectHare Smart Keywords] Level=${level}, ${keywords.length} keywords (${entityCount} entities) → [${keywords.map(k => `${k.text}(${k.type})`).join(', ')}]`);
-    }
 
     return keywords;
 }

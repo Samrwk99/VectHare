@@ -49,6 +49,7 @@ import AsyncUtils from './utils/async-utils.js';
 // VectHare modules - UI
 import { renderSettings, openDiagnosticsModal, loadWebLlmModels, updateWebLlmStatus, refreshAutoSyncCheckbox, updateContinueVectorizationButton, updateVectorizationStatus, openPurgeOptionsDialog, refreshContextReadout } from './ui/ui-manager.js';
 import { progressTracker } from './ui/progress-tracker.js';
+import { noteLegacyNeedsRebuild } from './core/legacy-collections.js';
 import { initializeVisualizer } from './ui/chunk-visualizer.js';
 import { initializeDatabaseBrowser } from './ui/database-browser.js';
 import { checkBackendHealth } from './ui/health-dashboard.js';
@@ -419,7 +420,7 @@ const RESUME_CHECK_RETRY_MS = 3000;
 function showResumeToast(pending, total) {
     // Unfinished groups are Sync Chat backlog, not Repair Chunks work.
     toastr.info(
-        `${pending} of ${total} message groups not yet vectorized. Use "Sync Chat" in VectHare's Actions panel to continue vectorization. Repair Chunks only fixes previously indexed chunks.`,
+        `${total - pending} of ${total} message groups are vectorized, ${pending} are left. Press "Sync Chat" in VectHare's Actions panel to continue.`,
         'VectHare: Unfinished vectorization',
         {
             timeOut: 20000,
@@ -706,7 +707,10 @@ async function offerResumeOfUnfinishedVectorization() {
                 // immediately nag with the toast. Button still updates (persistent
                 // affordance). Flag is consume-on-read so later natural checks toast.
                 const justStoppedByUser = consumeWasLastRunStoppedByUser();
-                if (result.pending > 0 && !isAnyOperationActive() && !justStoppedByUser) {
+                if (result.needsRevectorizing) {
+                    // Sync cannot add to these: do not send the user to it.
+                    noteLegacyNeedsRebuild(getChatCollectionId());
+                } else if (result.pending > 0 && !isAnyOperationActive() && !justStoppedByUser) {
                     vhLog(`VectHare: Unfinished vectorization detected (${result.pending}/${result.total} pending)`);
                     showResumeToast(result.pending, result.total);
                 }

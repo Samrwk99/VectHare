@@ -1,3 +1,4 @@
+import { requestInsert, readInsertFailure, insertError, storedFrom, insertJobsSupported } from './insert-job.js';
 import { itemMetadata } from './item-metadata.js';
 import { vhLog } from '../utils/log.js';
 /**
@@ -138,8 +139,8 @@ export class StandardBackend extends VectorBackend {
      * Insert vector items into a collection
      * Uses plugin API if available (for metadata support), falls back to native ST API
      */
-    async insertVectorItems(collectionId, items, settings) {
-        if (items.length === 0) return;
+    async insertVectorItems(collectionId, items, settings, control = null) {
+        if (items.length === 0) return null;
 
         const providerParams = getProviderSpecificParams(settings, false);
         const model = getModelFromSettings(settings);
@@ -155,12 +156,6 @@ export class StandardBackend extends VectorBackend {
 
         vhLog(`VectHare: Embedding ${items.length} chunks (avg: ${avgLen} chars, max: ${maxLen} chars at index ${longestChunkIndex}) - ${chunksWithKeywords} chunks have keywords`);
 
-        // Debug: Log first chunk's keywords if any
-        if (chunksWithKeywords > 0) {
-            const firstChunkWithKeywords = items.find(item => item.keywords && item.keywords.length > 0);
-            vhLog(`VectHare DEBUG: First chunk keywords:`, firstChunkWithKeywords.keywords);
-        }
-
         // Warn if chunks are unusually large (potential OOM risk)
         if (maxLen > 2000) {
             console.warn(`VectHare: Large chunk detected (${maxLen} chars). If you see OOM errors, try reducing chunk size.`);
@@ -169,11 +164,8 @@ export class StandardBackend extends VectorBackend {
 
         try {
             // Try plugin API first (supports metadata) - fallback to native API if unavailable
-            vhLog('VectHare DEBUG: this.pluginAvailable =', this.pluginAvailable);
             let usePluginApi = this.pluginAvailable;
             let endpoint = usePluginApi ? '/api/plugins/similharity/chunks/insert' : '/api/vector/insert';
-
-            vhLog(`VectHare DEBUG: Using ${usePluginApi ? 'PLUGIN' : 'NATIVE'} API for insertion (${endpoint})`);
             
             // Warn if keywords will be lost
             if (!usePluginApi && chunksWithKeywords > 0) {
@@ -197,10 +189,6 @@ export class StandardBackend extends VectorBackend {
                         vector: item.vector,
                         metadata: { ...itemMetadata(item), keywords: itemMetadata(item).keywords || [] },
                     };
-                    // Debug: Log first item's metadata
-                    if (item === items[0] && item.keywords?.length > 0) {
-                        vhLog(`VectHare DEBUG: First item metadata being sent:`, mappedItem.metadata);
-                    }
                     return mappedItem;
                 }),
                 source: settings.source || 'transformers',
@@ -223,20 +211,20 @@ export class StandardBackend extends VectorBackend {
                 ...providerParams,
             };
 
-            const response = await fetch(endpoint, {
+            const response = usePluginApi ? await requestInsert(payload, control) : await fetch(endpoint, {
                 method: 'POST',
                 headers: getRequestHeaders(),
                 body: JSON.stringify(payload),
             });
 
             if (!response.ok) {
-                const errorBody = await response.text().catch(() => 'No response body');
+                const failure = await readInsertFailure(response);
                 // #47: keep a forwarded Retry-After so the retry policy obeys it.
-                throw AsyncUtils.httpError(response,
-                    `Failed to insert vectors: ${response.status} - ${errorBody}`);
+                throw insertError(AsyncUtils.httpError(response,
+                    `Failed to insert vectors: ${response.status} - ${failure.text}`), failure, response);
             }
-
-            vhLog(`VectHare Standard: Inserted ${items.length} vectors into ${collectionId}`);
+            const result = usePluginApi ? await response.json().catch(() => null) : null;
+            return { stored: storedFrom(result), cancelled: result?.cancelled === true };
         } catch (error) {
             // Enhanced error logging for OOM debugging
             const isOOM = error.message?.includes('OrtRun') || error.message?.includes('error code = 6');
@@ -255,9 +243,25 @@ export class StandardBackend extends VectorBackend {
 
     /**
      * Delete vector items from a collection
-     * Uses native ST API
+     * VH-150: through the plugin when it can, which replaces the collection's file
+     * in one step; SillyTavern's own delete rewrites it in place, and closing
+     * SillyTavern in that moment left it unreadable.
      */
     async deleteVectorItems(collectionId, hashes, settings) {
+        if (this.pluginAvailable && await insertJobsSupported()) {
+            const response = await fetch('/api/plugins/similharity/chunks/delete', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({
+                    backend: 'vectra', collectionId, hashes,
+                    source: settings.source || 'transformers',
+                    model: getModelFromSettings(settings),
+                }),
+            });
+            if (response.ok) return;
+            const errorBody = await response.text().catch(() => 'No response body');
+            throw new Error(`Failed to delete vectors: ${response.status} ${response.statusText} - ${errorBody}`);
+        }
         // VH-096: SillyTavern picks the collection's model folder from the
         // request's model for openai, ollama, cohere, vllm and others; without
         // it the delete went to a folder named "undefined" and removed nothing.

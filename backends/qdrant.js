@@ -1,3 +1,4 @@
+import { requestInsert, readInsertFailure, insertError, storedFrom } from './insert-job.js';
 import { itemMetadata } from './item-metadata.js';
 import { readInitResponse } from './init-response.js';
 import { setBackendWriteRefusal } from '../core/plugin-health.js';
@@ -300,8 +301,8 @@ export class QdrantBackend extends VectorBackend {
         return data.items.map(item => item.hash);
     }
 
-    async insertVectorItems(collectionId, items, settings) {
-        if (items.length === 0) return;
+    async insertVectorItems(collectionId, items, settings, control = null) {
+        if (items.length === 0) return null;
 
         // Strip registry key prefix to get the actual collection ID for Qdrant
         const strippedCollectionId = this._stripRegistryPrefix(collectionId);
@@ -317,52 +318,53 @@ export class QdrantBackend extends VectorBackend {
             batches.push(items.slice(i, i + BATCH_SIZE));
         }
 
-        vhLog(`VectHare Qdrant: Inserting ${items.length} vectors in ${batches.length} batch(es) of up to ${BATCH_SIZE} items`);
+        const stored = [];
+        let knowsStored = true, cancelled = false;
 
         // Process each batch
         for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
             const batch = batches[batchIndex];
-            const batchNum = batchIndex + 1;
 
-            const response = await fetch('/api/plugins/similharity/chunks/insert', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({
-                    backend: BACKEND_TYPE,
-                    collectionId: actualCollectionId,
-                    items: batch.map(item => {
-                        // Include keywords in the text for embedding/indexing
-                        let textWithKeywords = item.text || '';
-                        if (item.keywords && item.keywords.length > 0) {
-                            const keywordTexts = item.keywords.map(kw => kw.text || kw).join(' ');
-                            textWithKeywords += ` [KEYWORDS: ${keywordTexts}]`;
-                        }
+            const response = await requestInsert({
+                backend: BACKEND_TYPE,
+                collectionId: actualCollectionId,
+                items: batch.map(item => {
+                    // Include keywords in the text for embedding/indexing
+                    let textWithKeywords = item.text || '';
+                    if (item.keywords && item.keywords.length > 0) {
+                        const keywordTexts = item.keywords.map(kw => kw.text || kw).join(' ');
+                        textWithKeywords += ` [KEYWORDS: ${keywordTexts}]`;
+                    }
 
-                        const metadata = itemMetadata(item);
+                    const metadata = itemMetadata(item);
 
-                        // Add content_type for multitenancy mode
-                        if (isLegacyShared(storage)) {
-                            metadata.content_type = strippedCollectionId;
-                        }
+                    // Add content_type for multitenancy mode
+                    if (isLegacyShared(storage)) {
+                        metadata.content_type = strippedCollectionId;
+                    }
 
-                        return {
-                            hash: item.hash,
-                            text: textWithKeywords,
-                            index: item.index,
-                            vector: item.vector,
-                            metadata,
-                        };
-                    }),
-                    source: settings.source || 'transformers',
-                    model: getModelFromSettings(settings),
-                    ...getProviderSpecificParams(settings),
-                    // 9c: a v2 collection's location; later batches name it exactly.
-                    ...v2Field(batchIndex === 0 ? storage : storageOf(strippedCollectionId, settings)),
+                    return {
+                        hash: item.hash,
+                        text: textWithKeywords,
+                        index: item.index,
+                        vector: item.vector,
+                        metadata,
+                    };
                 }),
-            });
+                source: settings.source || 'transformers',
+                model: getModelFromSettings(settings),
+                ...getProviderSpecificParams(settings),
+                // 9c: a v2 collection's location; later batches name it exactly.
+                ...v2Field(batchIndex === 0 ? storage : storageOf(strippedCollectionId, settings)),
+            }, control && { ...control,
+                initialConfig: batchIndex === 0 ? control.initialConfig : null,
+                onProgress: (saved, _total, embedded) => control.onProgress?.(stored.length + saved, items.length, stored.length + embedded) });
 
             if (!response.ok) {
-                const errorBody = await response.text().catch(() => 'No response body');
+                const failure = await readInsertFailure(response);
+                failure.stored = [...stored, ...failure.stored];
+                if (storage.v2) await recordInsertLocation(strippedCollectionId, failure.storage);
+                const errorBody = failure.text;
 
                 // Check for dimension mismatch error
                 if (errorBody.includes('Vector dimension error') || errorBody.includes('dimension')) {
@@ -370,32 +372,31 @@ export class QdrantBackend extends VectorBackend {
                     if (dimensionMatch) {
                         const expectedDim = dimensionMatch[1];
                         const gotDim = dimensionMatch[2];
-                        throw new Error(
+                        throw insertError(new Error(
                             `[Qdrant] Vector dimension mismatch: Collection "${actualCollectionId}" expects ${expectedDim}-dimensional vectors, but received ${gotDim}-dimensional vectors. ` +
                             `This happens when switching embedding models. Solution: Delete the collection in Database Browser or use Qdrant API to drop it, then re-vectorize.`
-                        );
+                        ), failure, response);
                     }
-                    throw new Error(
+                    throw insertError(new Error(
                         `[Qdrant] Vector dimension mismatch in collection "${actualCollectionId}". ` +
                         `This typically means you switched embedding models. Solution: Delete the collection and re-vectorize. Error: ${errorBody}`
-                    );
+                    ), failure, response);
                 }
 
-                throw new Error(`[Qdrant] Failed to insert ${items.length} vectors into ${actualCollectionId}: ${response.status} ${response.statusText} - ${errorBody}`);
+                throw insertError(new Error(`[Qdrant] Failed to insert ${items.length} vectors into ${actualCollectionId}: ${response.status} ${response.statusText} - ${errorBody}`), failure, response);
             }
 
-            if (storage.v2) {
-                const result = await response.json().catch(() => null);
-                await recordInsertLocation(strippedCollectionId, result?.storage);
-            }
-            vhLog(`VectHare Qdrant: Batch ${batchNum}/${batches.length} completed (${batch.length} vectors)`);
+            const result = await response.json().catch(() => null);
+            if (storage.v2) await recordInsertLocation(strippedCollectionId, result?.storage);
+            const saved = storedFrom(result);
+            if (saved) stored.push(...saved); else knowsStored = false;
+            if (result?.cancelled === true) { cancelled = true; break; }
         }
         // VH-028/VH-029: the adapter does not register the collection (a bare key
         // here made Purge All and "is this collection new?" go wrong); the callers
         // register backend:source:id once the collection's saved settings exist.
 
-        const mode = isLegacyShared(storage) ? 'multitenancy' : 'separate';
-        vhLog(`VectHare Qdrant: Inserted ${items.length} vectors into ${actualCollectionId} (${mode} mode, content_type: ${strippedCollectionId})`);
+        return { stored: knowsStored ? stored : null, cancelled };
     }
 
     async deleteVectorItems(collectionId, hashes, settings) {

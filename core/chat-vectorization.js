@@ -13,7 +13,9 @@ import AsyncUtils from '../utils/async-utils.js';
  */
 
 import { getCurrentChatId, is_send_press, setExtensionPrompt, substituteParams, chat_metadata, extension_prompts, extension_prompt_types } from '../../../../../script.js';
-import { getContext } from '../../../../extensions.js';
+import { extension_settings, getContext } from '../../../../extensions.js';
+import { settleInserts, isNetworkFailure, waitForConnection, ConnectionLostError } from '../backends/insert-job.js';
+import { getModelField } from './providers.js';
 import { getStringHash as calculateHash, waitUntilCondition, onlyUnique, uuidv4 } from '../../../../utils.js';
 import { isUnitStrategy, groupConversationTurns } from './chunking.js';
 import { extractChatKeywords, extractBM25Keywords } from './keyword-boost.js';
@@ -976,6 +978,7 @@ export async function planChatVectorizationRebuild(settings) {
         }
     }
 
+    await settleInserts(collectionId, settings, getStopSignal());
     let chunkCount = 0;
     try {
         const hashes = await getSavedHashes(collectionId, settings, false, getStopSignal());
@@ -989,6 +992,18 @@ export async function planChatVectorizationRebuild(settings) {
         saved = await readInitialVectorizationConfig(collectionId, settings);
     } catch (error) {
         return { action: 'blocked', reason: `The original configuration could not be read: ${error.message}` };
+    }
+    // VH-149: an interrupted first run left chunks but no saved settings. Sync
+    // can finish it when the chunks prove what they are; without this check the
+    // button refused before Sync got to try.
+    let interrupted = false;
+    if (saved.status === 'missing' && chunkCount > 0) {
+        interrupted = firstInsertInterrupted(collectionId);
+        const recovered = await recoverEmptyFirstSyncPreflight(collectionId, settings).catch(error => {
+            console.warn('VectHare: The interrupted first vectorization could not be checked:', error.message);
+            return null;
+        });
+        if (recovered?.status === 'compatible') saved = await readInitialVectorizationConfig(collectionId, settings);
     }
 
     if (saved.status === 'valid' && saved.config?.chunking?.pipeline === 'scene-markers') {
@@ -1049,7 +1064,10 @@ export async function planChatVectorizationRebuild(settings) {
         action: 'rebuild', collectionId, chunkCount, differences: [],
         annotationCount: getAnnotatedChunkHashes(collectionId).length,
         reason: saved.status === 'missing'
-            ? 'This chat\'s memories were made by an older VectHare that did not record its settings, so Sync cannot add to them. Re-vectorize to rebuild them.'
+            ? interrupted
+                ? 'This chat\'s first vectorization was interrupted before its settings were saved, and the stored chunks ' +
+                  'no longer match this chat and these settings, so Sync cannot add to them safely. Re-vectorize to rebuild them.'
+                : 'This chat\'s memories were made by an older VectHare that did not record its settings, so Sync cannot add to them. Re-vectorize to rebuild them.'
             : `The original configuration could not be verified (${saved.status}).`,
     };
 }
@@ -1926,8 +1944,8 @@ function allPhysicalCopiesMatchGroups(ledger, hash, records, eligibleGroups) {
             indexedChatProvenance(meta, ledger, group)));
 }
 
-async function readIdentityInventory(collectionId, settings) {
-    const data = await getSavedHashes(collectionId, settings, true, getStopSignal(), true);
+async function readIdentityInventory(collectionId, settings, signal = getStopSignal()) {
+    const data = await getSavedHashes(collectionId, settings, true, signal, true);
     if (!Array.isArray(data?.hashes) || !Array.isArray(data?.metadata) ||
         data.hashes.length !== data.metadata.length) {
         throw new Error('Identity ledger requires a complete aligned backend inventory');
@@ -1949,7 +1967,7 @@ async function readIdentityInventory(collectionId, settings) {
  * complete and well-formed, falls back to the full inventory read.
  * Only for lookups of these hashes - never for "everything stored".
  */
-async function readInventoryForHashes(collectionId, settings, hashes, fallback = null) {
+async function readInventoryForHashes(collectionId, settings, hashes, fallback = null, signal = getStopSignal()) {
     const wanted = [...new Set((hashes || []).map(String))];
     if (!wanted.length) return new Map();
     let result = null;
@@ -1985,14 +2003,14 @@ async function readInventoryForHashes(collectionId, settings, hashes, fallback =
         }
         if (wellFormed) return byHash;
     }
-    return fallback ? fallback() : readIdentityInventory(collectionId, settings);
+    return fallback ? fallback() : readIdentityInventory(collectionId, settings, signal);
 }
 
 // A missing ledger can be reconstructed only for current groups whose exact
 // source indices, message hashes, original submitted text, and source UIDs
 // are still attested by the backend. Stale/ambiguous historical vectors stay
 // unclaimed: Repair will not delete them or manufacture edited-message UIDs.
-async function rebuildMissingIdentityLedger(collectionId, settings, config, chat) {
+async function rebuildMissingIdentityLedger(collectionId, settings, config, chat, replacesToken = 'missing') {
     const binding = identityBinding(settings, config);
     const inventory = await readIdentityInventory(collectionId, settings);
     const items = collectGroupedItems(chat, settings);
@@ -2040,8 +2058,9 @@ async function rebuildMissingIdentityLedger(collectionId, settings, config, chat
     if (!trusted.every(group => verifiedGroupHash(ledger, group, inventory))) {
         throw new Error('Backend identity evidence changed; ledger rebuild blocked');
     }
-    // Rebuilt only when the read found no ledger: it must still be missing.
-    await saveLedgerVersioned(ledger, ledgerTokensSeen.value ? 'missing' : undefined);
+    // Rebuilt when the read found no ledger (it must still be missing) or one
+    // the caller read and replaces.
+    await saveLedgerVersioned(ledger, ledgerTokensSeen.value ? replacesToken : undefined);
     console.info(`VectHare: Rebuilt ${trusted.length} verified groups for the current chat; unverified vectors retained`);
     return ledger;
 }
@@ -2238,7 +2257,10 @@ async function recoverEmptyFirstSyncPreflight(collectionId, settings) {
     // 9c: an interrupted first insert into a new-layout collection staged its
     // ledger with that layout; describe the collection by its own storage.
     settings = settingsForCollectionStorage(collectionId, settings);
-    if (!canRecordInitialVectorizationConfig(collectionId, settings)) return null;
+    // VH-149: after a reload the collection is listed (found on the server), so
+    // being listed does not rule out an interrupted first insert. Only "start
+    // over empty" below still needs an unlisted collection.
+    const unlisted = canRecordInitialVectorizationConfig(collectionId, settings);
     const saved = await readInitialVectorizationConfig(collectionId, settings);
     if (saved.status !== 'missing' || saved.physicalAbsent) return null;
     // VH-016: the ledger is found by the settings of the first insert. Those
@@ -2256,15 +2278,18 @@ async function recoverEmptyFirstSyncPreflight(collectionId, settings) {
             break;
         } catch { /* No matching ledger is NOT proof of a failed first insert. */ }
     }
-    if (!config || !ledger) return null;
+    const adopt = () => adoptInterruptedFirstInsert(collectionId, settings, candidates, kept);
+    if (!config || !ledger) return await adopt();
     // Only an interrupted first INSERT qualifies. A clean historical ledger,
     // even with no vectors left, must not be silently reset.
     if (ledger.state !== 'dirty' || !ledger.pending?.insertHashes?.length ||
         ledger.pending.deleteHashes.length || ledger.groups.some(group => group.indexed)) {
-        return null;
+        return await adopt();
     }
     const inventory = await assertEmptyFirstInsertCollection(collectionId, settings, saved, true);
+    if (!inventory) return null;
     if (inventory.size === 0) {
+        if (!unlisted) return null;
         return { status: 'new', settings: snapshotCollectionOperationSettings(settings), config };
     }
     // #78: the first insert succeeded but the initial configuration was never
@@ -2275,12 +2300,69 @@ async function recoverEmptyFirstSyncPreflight(collectionId, settings) {
     const attested = [...inventory].every(([hash, records]) => pending.has(hash) &&
         records.every(meta => ledger.groups.some(group => String(group.hash) === hash &&
             indexedChatProvenance(meta, ledger, group))));
-    if (!attested) return null;
+    if (!attested) return await adopt();
     config.identityLedger = 1;
     if (!await saveInitialVectorizationConfig(collectionId, config, settings)) return null;
     setCollectionMeta(collectionId, { firstInsertConfig: null });
     return resolveCollectionOperationSettings(collectionId, settings, 'sync-chat', chatConfigChunking(settings));
 }
+
+/**
+ * VH-149: chunks of an interrupted first vectorization whose ledger does not
+ * list them (Stop, start, Stop: the first run's batch landed after the second
+ * run had begun a new ledger). They are adopted only when EVERY stored record
+ * proves what it is: written by Sync for this very chat collection, embedded
+ * with the candidate's provider and model, and exactly what the candidate's
+ * chunking and cleaning make of this chat's current messages. Then the settings
+ * are saved and the ledger is rebuilt from the records; nothing is embedded
+ * again. Anything short of that proof changes nothing.
+ */
+async function adoptInterruptedFirstInsert(collectionId, settings, candidates, kept) {
+    const target = captureChatTarget();
+    if (!target) return null;
+    const model = value => String(value || '').trim().replace(/:latest$/i, '').toLowerCase();
+    for (const candidate of candidates) {
+        try {
+            const resolved = await resolveCollectionOperationSettings(collectionId, settings, 'sync-chat',
+                chatConfigChunking(settings), { savedConfig: { ...candidate, identityLedger: 1 } });
+            const inventory = await readIdentityInventory(collectionId, resolved.settings);
+            if (!inventory.size) return null;
+            const embeddedAlike = meta => {
+                // Qdrant and Milvus name the model on each record, Standard in its folder.
+                if (meta.embeddingSource == null) {
+                    return candidate === kept || ['standard', 'vectra'].includes(settings.vector_backend || 'standard');
+                }
+                return meta.embeddingSource === candidate.embedding.provider &&
+                    model(meta.embeddingModel) === model(resolved.settings[getModelField(candidate.embedding.provider)]);
+            };
+            const proven = new Set();
+            for (const item of collectGroupedItems(target.messages, resolved.settings)) {
+                const records = inventory.get(String(item.hash)) || [];
+                for (const variant of records.length ? textVariants(item) : []) {
+                    const fingerprint = `sha256:${await sha256Text(variant.text)}`;
+                    for (const meta of records) {
+                        if (embeddedAlike(meta) && chatRecordMatchesItem(meta, variant, collectionId, fingerprint)) proven.add(meta);
+                    }
+                }
+            }
+            if (![...inventory.values()].every(records => records.every(meta => proven.has(meta)))) continue;
+            if (!isChatTargetCurrent(target, collectionId)) return null;
+            const old = await identityLedgerRequest('read', collectionId, identityBinding(resolved.settings, resolved.config));
+            await rebuildMissingIdentityLedger(collectionId, resolved.settings, resolved.config, target.messages,
+                old.token ?? 'missing');
+            if (!await saveInitialVectorizationConfig(collectionId, { ...candidate, identityLedger: 1 }, resolved.settings)) continue;
+            setCollectionMeta(collectionId, { firstInsertConfig: null });
+            console.info(`VectHare: Recovered ${inventory.size} chunk(s) of an interrupted first vectorization of ${collectionId}`);
+            return await resolveCollectionOperationSettings(collectionId, settings, 'sync-chat', chatConfigChunking(settings));
+        } catch (error) {
+            console.debug(`VectHare: interrupted chunks of ${collectionId} not recovered with these settings:`, error.message);
+        }
+    }
+    return null;
+}
+
+/** Whether chunks without saved settings come from an interrupted first run (and not from an older VectHare). */
+const firstInsertInterrupted = collectionId => Boolean(getCollectionMeta(collectionId)?.firstInsertConfig);
 
 /**
  * Filters out chunks that have been disabled by scene vectorization
@@ -2436,6 +2518,8 @@ async function rerankWithBananaBread(query, chunks, settings) {
  * @param {number} batchSize Number of messages to process per call
  * @returns {Promise<object>} Progress info
  */
+// Trying the next batch would only fail the same way (or wait as long again).
+const RUN_ENDING = new Set(['VH_CONNECTION_LOST', 'VH_NO_PROGRESS']);
 export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = false, validationToken = null,
     verifiedConfig = null, runCache = null) {
     settings = snapshotCollectionOperationSettings(settings);
@@ -2458,9 +2542,6 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
     if (!isChatTargetCurrent(target)) return syncDeferred();
     const collectionId = binding.writable ? binding.collectionId : null;
     if (collectionId && !isChatTargetCurrent(target, collectionId)) return syncDeferred();
-    vhLog(`🔍 VectHare DEBUG: getChatCollectionId() returned: "${collectionId}"`);
-    vhLog(`🔍 VectHare DEBUG: settings.vector_backend = "${settings.vector_backend}"`);
-    vhLog(`🔍 VectHare DEBUG: settings.source = "${settings.source}"`);
     if (!collectionId) {
         return { remaining: -1, messagesProcessed: 0, chunksCreated: 0 };
     }
@@ -2632,6 +2713,11 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             clearReconciliationMarker(collectionId); // #24: verified pass completed
             if (!isChatTargetCurrent(target, collectionId)) return syncDeferred();
         }
+
+        // VH-149: an insert this page (or the one before a reload) gave up on may
+        // still be saving its last text.
+        await settleInserts(collectionId, settings, getStopSignal());
+        if (!isChatTargetCurrent(target, collectionId)) return syncDeferred();
 
         // Snapshot groups while the original chat is still active; never read a
         // different chat's messages after a backend await.
@@ -2987,7 +3073,11 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             const key = String(item.hash);
             // #51: identical text produces one hash and needs one embedding,
             // with or without the ledger. Queueing it twice embeds it twice.
-            if (existingHashes.has(key) || queuedHashKeys.has(key)) continue;
+            if (existingHashes.has(key)) {
+                clearSyncItemFailure(collectionId, item.hash); // stored after all
+                continue;
+            }
+            if (queuedHashKeys.has(key)) continue;
             // #49: text cleaning can empty a message completely. An empty input
             // cannot be embedded (providers error or return nothing), so it is
             // not queued at all rather than sent as a single space.
@@ -3002,13 +3092,15 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             else queue.enqueue(item);
         }
         // Nothing else to do: retry the cooling groups rather than idling.
-        if (queue.isEmpty()) for (const item of coolingItems) queue.enqueue(item);
+        const retriedOnly = queue.isEmpty() && coolingItems.length > 0;
+        if (retriedOnly) for (const item of coolingItems) queue.enqueue(item);
+        const waiting = retriedOnly ? 0 : coolingItems.length; // not stored, not tried in this pass
         if (emptyAfterCleaning) {
             console.info(`VectHare: ${emptyAfterCleaning} group(s) have no text after cleaning and were not vectorized`);
         }
 
         // Show existing saved groups before processing new ones.
-        const groupsDoneAtStart = groupedItems.length - queue.size;
+        const groupsDoneAtStart = groupedItems.length - queue.size - waiting;
         if (manualPanel) {
             progressTracker.stats.totalItems = groupedItems.length;
             progressTracker.stats.embeddedChunks = groupsDoneAtStart;
@@ -3039,36 +3131,71 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
         let chunksCreated = 0;
         let groupsCompleted = 0;
         let itemsFailed = 0;
+        let lastFailure = null;
+        let slotsWithoutSave = 0;
+        let outcomeKnown = true; // false: a write was given up on, and may still land
         const attemptedHashes = []; // P1: verified after the batch
         const label = strategy === 'per_message' ? 'Message' : 'Group';
+        const passStartedAt = Date.now();
+        // VH-149: asked by the insert while it works. The rest of a batch gives way
+        // to Stop, Pause, a chat switch, and a generation (whose recall would
+        // otherwise wait behind this batch at the embedding server).
+        const giveWay = () => isVectorizationStopped() || isVectorizationPaused() ||
+            !isChatTargetCurrent(target, collectionId) || isGenerating();
+
+        // Records what the first chunks of a new collection were made with.
+        // Existing/legacy collections must not be assigned today's settings.
+        const recordFirstWrite = async () => {
+            if (existingHashes.size !== 0 || !wasUnregistered || initialConfigRecorded || !initialConfig) return;
+            initialConfigRecorded = await saveInitialVectorizationConfig(collectionId, initialConfig, settings);
+            if (!initialConfigRecorded) return;
+            setCollectionMeta(collectionId, { verifiedPurgeDestination: null, firstInsertConfig: null });
+            adoptDefaultDecayForNewCollection(collectionId, 'chat');
+        };
+        // Registered after the first saved chunk (prevents ghost collections).
+        const registerWritten = () => {
+            if (isRegistered) return;
+            const registryKey = `${settings.vector_backend || 'standard'}:${settings.source || 'transformers'}:${collectionId}`;
+            registerCollection(registryKey);
+            isRegistered = true;
+            vhLog(`VectHare: Registered collection ${registryKey} after its first saved chunks`);
+        };
+        // To the front: the ledger has staged exactly this pass's first items.
+        const putBack = rest => { queue.items.unshift(...rest); };
+        /** Counts the saved part of a slot; returns the groups that are still to do. */
+        const settleSlot = (slot, hashes) => {
+            const done = new Set((hashes || []).map(String));
+            const written = slot.filter(item => done.has(String(item.hash)));
+            for (const item of written) {
+                attemptedHashes.push(String(item.hash));
+                clearSyncItemFailure(collectionId, item.hash);
+            }
+            itemsProcessed += written.length;
+            groupsCompleted += written.length;
+            chunksCreated += written.length;
+            slotsWithoutSave = written.length ? 0 : slotsWithoutSave + 1;
+            return slot.filter(item => !done.has(String(item.hash)));
+        };
 
         while (!queue.isEmpty() && itemsProcessed < batchSize) {
             if (!isChatTargetCurrent(target, collectionId)) return syncDeferred();
             // VectHare+: honor Pause/Stop inside the batch loop. The rest of the
             // queue is left untouched (nothing lost) and every already-successful
             // item is already persisted, so any later run continues seamlessly.
-            if (isVectorizationStopped() || isVectorizationPaused()) {
-                vhLog(`VectHare: Sync ${isVectorizationStopped() ? 'stopped' : 'paused'} by user with ${queue.size} item(s) still pending (completed work kept)`);
-                if (isVectorizationStopped()) requireReconciliationAfterStop(collectionId);
-                break;
-            }
+            if (isVectorizationStopped() || isVectorizationPaused()) break;
             // A generation started: leave the rest for the next pass (it runs
-            // when the reply arrives), so this message's recall does not wait
-            // behind more of this sync's embedding requests. Nothing is lost.
-            if (!bypassAutoSync && itemsProcessed > 0 && isGenerating()) {
-                vhLog(`VectHare: Sync paused for a generation with ${queue.size} item(s) still pending (completed work kept)`);
+            // when the reply arrives, or when a manual run resumes).
+            if (itemsProcessed > 0 && isGenerating()) {
+                vhLog(`VectHare: Sync waits for a generation with ${queue.size} item(s) still pending (completed work kept)`);
                 break;
             }
             // #41: submit several groups per embed/insert request instead of one
             // request per group, bounded by Insert Batch Size and this pass's
-            // own item budget. A failed slot is retried as whole groups on a
-            // later pass, never re-inserted item by item (which would duplicate
-            // records on backends that append rather than replace).
+            // own item budget.
             const slotSize = Math.max(1, Math.min(
                 Number(settings.insert_batch_size) || 50, batchSize - itemsProcessed));
             const slot = [];
             while (slot.length < slotSize && !queue.isEmpty()) slot.push(queue.dequeue());
-            for (const queued of slot) attemptedHashes.push(String(queued.hash));
 
             try {
                 // Prepare items for insertion (add source metadata)
@@ -3081,110 +3208,88 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
                     };
                 });
 
-                // Insert chunks (insertVectorItems handles duplicates at DB level)
-                // R13: pass the Stop signal - Stop now cancels the in-flight
-                // embedding/insert request instead of draining it
-                if (chunks.length > 0) {
-                    if (!isChatTargetCurrent(target, collectionId)) return syncDeferred();
-                    assertCollectionOperationSettingsStable(capturedConfig, settings, chatConfigChunking(settings));
-                    recordChatStore(collectionId, settings);
-                    manualPanel?.beginEmbedTiming(); // S4
-                    try {
-                        await insertVectorItems(collectionId, chunks, settings, (embedded, total, phase) => {
-                            // R7 FIX: vectorizeAll feeds the panel collection-wide
-                            // totals; this callback only updates the current-item line.
-                            vhLog(`[Chat Vectorization] Embedding progress callback: ${embedded}/${total}`);
-
-                            // #34: the insert layer reports which phase it is in;
-                            // inferring it from a percentage was a guess.
-                            const span = slot.length > 1
-                                ? `${itemsProcessed + 1}-${itemsProcessed + slot.length}` : `${itemsProcessed + 1}`;
-                            progressTracker.updateCurrentItem(`${label} ${span}/${batchSize} - ${phase || 'Processing'}: ${embedded}/${total} chunks`);
-                            if (manualPanel && manualPanel.isCurrentRun(manualPanelRunId)) {
-                                // S2: the bar moves inside the batch, and the status
-                                // line counts groups, not only whole batches.
-                                const fraction = total > 0 ? Math.min(Math.max(embedded / total, 0), 1) : 0;
-                                const partial = groupsCompleted + fraction * slot.length;
-                                manualPanel.setPartialUnits(partial);
-                                manualPanel.setPhase(phaseText('Embedding',
-                                    Math.floor(groupsDoneAtStart + partial), groupedItems.length), { log: false });
-                            }
-                        }, getStopSignal());
-                    } finally {
-                        manualPanel?.endEmbedTiming();
-                    }
-                    chunksCreated += chunks.length;
-                    // Only an empty collection can receive a first-vectorization record.
-                    // Existing/legacy collections must not be assigned today's settings.
-                    if (existingHashes.size === 0 && wasUnregistered && !initialConfigRecorded) {
-                        initialConfigRecorded = await saveInitialVectorizationConfig(collectionId, initialConfig, settings);
-                        if (initialConfigRecorded) {
-                            setCollectionMeta(collectionId, { verifiedPurgeDestination: null, firstInsertConfig: null });
-                            adoptDefaultDecayForNewCollection(collectionId, 'chat');
-                        }
-                        if (identityLedger && !initialConfigRecorded) {
-                            throw new Error('Cannot confirm ledger capability in saved collection settings');
-                        }
-                    }
-
-                    // Register on first successful insert (prevents ghost collections)
-                    if (!isRegistered) {
-                        // Construct proper registry key: backend:source:collectionId
-                        const backend = settings.vector_backend || 'standard';
-                        const source = settings.source || 'transformers';
-                        const registryKey = `${backend}:${source}:${collectionId}`;
-                        registerCollection(registryKey);
-                        isRegistered = true;
-                        vhLog(`VectHare: Registered collection ${registryKey} after first successful insert`);
-                    }
-                    // An in-flight insert can finish after switching chats. Keep
-                    // its original collection registered, then stop this sync.
-                    if (!isChatTargetCurrent(target, collectionId)) return syncDeferred();
-                    groupsCompleted += slot.length;
-                    for (const written of slot) clearSyncItemFailure(collectionId, written.hash);
+                assertCollectionOperationSettingsStable(capturedConfig, settings, chatConfigChunking(settings));
+                recordChatStore(collectionId, settings);
+                manualPanel?.beginEmbedTiming(); // S4
+                let outcome;
+                try {
+                    // saved/total come from the plugin's own record of what is stored.
+                    outcome = await insertVectorItems(collectionId, chunks, settings, (saved, total, phase, embedded) => {
+                        if (!manualPanel?.isCurrentRun(manualPanelRunId)) return;
+                        const doneNow = groupsDoneAtStart + groupsCompleted + saved;
+                        manualPanel.setSavedUnits(doneNow);
+                        manualPanel.setPhase(phaseText('Embedding', doneNow, groupedItems.length), { log: false });
+                        manualPanel.updateCurrentItem(`This batch: ${saved}/${total} saved` +
+                            `${embedded > saved ? `, ${embedded} embedded` : ''}`, { log: false });
+                    }, getStopSignal(), { shouldStop: giveWay,
+                        initialConfig: existingHashes.size === 0 && wasUnregistered && !initialConfigRecorded ? initialConfig : null });
+                } finally {
+                    manualPanel?.endEmbedTiming();
                 }
+                if (outcome.stored.length) {
+                    await recordFirstWrite();
+                    if (identityLedger && !initialConfigRecorded && existingHashes.size === 0 && wasUnregistered) {
+                        throw new Error('Cannot confirm ledger capability in saved collection settings');
+                    }
+                    registerWritten();
+                }
+                // Chunks that can never be stored (said once to the user) do not hold up the rest.
+                const rest = settleSlot(slot, [...outcome.stored, ...outcome.skipped]);
+                putBack(rest);
+                // An in-flight insert can finish after switching chats. Its
+                // original collection is registered above; then this sync stops.
+                if (!isChatTargetCurrent(target, collectionId)) return syncDeferred();
+                if (outcome.cancelled) break; // gave way: the loop's own checks say to what
             } catch (itemError) {
-                // R13: an aborted request (user pressed Stop) is a CLEAN stop,
-                // not a failed item - exit the batch loop immediately. The loop
-                // top then handles the normal stop bookkeeping.
-                if (isVectorizationStopped()) {
-                    for (const pending of slot) queue.enqueue(pending); // still pending
-                    requireReconciliationAfterStop(collectionId);
-                    break;
-                }
                 if (identityLedger && itemError.message?.includes('Cannot confirm ledger capability')) {
                     throw itemError; // never write further vectors without a saved identity marker
                 }
-                // Log error but continue processing other items
-                console.warn(`VectHare: Failed to process ${slot.length} item(s) (hashes: ${slot.map(i => i.hash).join(', ')}):`, itemError.message);
-                itemsFailed += slot.length;
-                for (const failed of slot) noteSyncItemFailure(collectionId, failed.hash, itemError.message);
+                // What was saved before the failure is saved: it is counted, and not embedded again.
+                const rest = settleSlot(slot, itemError.stored);
+                if (!('failedHash' in itemError)) outcomeKnown = false; // not the plugin's own answer
                 // VH-077: the first slot of a new collection can fail after some of its
-                // rows were written (one request per item). Those rows were written in
-                // this run with today's settings, so record the saved settings now;
-                // otherwise the collection would stay unrecorded for good.
-                if (existingHashes.size === 0 && wasUnregistered && !initialConfigRecorded && initialConfig) {
-                    try {
-                        initialConfigRecorded = await saveInitialVectorizationConfig(collectionId, initialConfig, settings);
-                        if (initialConfigRecorded) {
-                            setCollectionMeta(collectionId, { verifiedPurgeDestination: null, firstInsertConfig: null });
-                            adoptDefaultDecayForNewCollection(collectionId, 'chat');
-                            if (!isRegistered) {
-                                registerCollection(`${settings.vector_backend || 'standard'}:${settings.source || 'transformers'}:${collectionId}`);
-                                isRegistered = true;
-                            }
-                            vhLog(`VectHare: Saved settings recorded for ${collectionId} after a partly written first batch`);
-                        }
-                    } catch (configError) {
-                        console.debug('VectHare: No saved settings after the failed first batch (nothing was written?):', configError.message);
-                    }
+                // rows were written. They were written in this run with today's
+                // settings, so record those now; otherwise the collection would stay
+                // unrecorded for good.
+                if (rest.length < slot.length || !('failedHash' in itemError)) try {
+                    await recordFirstWrite();
+                    if (initialConfigRecorded) registerWritten();
+                } catch (configError) {
+                    console.debug('VectHare: No saved settings after the failed first batch (nothing was written?):', configError.message);
                 }
+                // R13: a Stop that could not wait for the server. Not a failure,
+                // but the server may still save one more text: reconcile next time.
+                if (isVectorizationStopped()) {
+                    putBack(rest);
+                    requireReconciliationAfterStop(collectionId);
+                    break;
+                }
+                if (RUN_ENDING.has(itemError.code)) {
+                    putBack(rest);
+                    requireReconciliationAfterStop(collectionId);
+                    throw itemError;
+                }
+                // Log error but continue processing other items. When one text was
+                // refused, only that one waits for a retry; the others are tried
+                // again now - unless nothing gets saved at all any more.
+                const refused = rest.find(item => String(item.hash) === String(itemError.failedHash));
+                const failedNow = refused && slotsWithoutSave < 2 ? [refused] : rest;
+                putBack(rest.filter(item => !failedNow.includes(item)));
+                for (const failed of failedNow) noteSyncItemFailure(collectionId, failed.hash, itemError.message);
+                itemsFailed += failedNow.length;
+                itemsProcessed += failedNow.length;
+                lastFailure = itemError.message;
+                console.warn(`VectHare: ${failedNow.length} chunk(s) could not be stored in ${collectionId}` +
+                    `${rest.length < slot.length ? ` (${slot.length - rest.length} of the same batch are saved)` : ''}: ${itemError.message}`);
                 // Don't rethrow - continue with the next slot
             }
-
-            itemsProcessed += slot.length;
-            progressTracker.updateCurrentItem(`${label} ${itemsProcessed}/${batchSize}${itemsFailed > 0 ? ` (${itemsFailed} failed)` : ''}`);
         }
+        // VH-151: one line per batch, with the numbers that are true in the database.
+        const savedNow = groupsDoneAtStart + groupsCompleted;
+        vhLog(`VectHare: Sync batch: ${groupsCompleted} saved${itemsFailed ? `, ${itemsFailed} failed` : ''} in ` +
+            `${((Date.now() - passStartedAt) / 1000).toFixed(1)}s; ${savedNow}/${groupedItems.length} ${label.toLowerCase()}s of this chat are stored`);
+        // The bookkeeping below belongs to work that is already saved: Stop does not cancel it.
+        const bookkeeping = null;
 
         progressTracker.updateCurrentItem(null);
         let batchInventory = null;
@@ -3200,7 +3305,7 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             if (cachedPlan?.inventory instanceof Map) {
                 let full = null;
                 const delta = await readInventoryForHashes(collectionId, settings, attemptedHashes,
-                    async () => (full = await readIdentityInventory(collectionId, settings)));
+                    async () => (full = await readIdentityInventory(collectionId, settings, bookkeeping)), bookkeeping);
                 if (full) {
                     batchInventory = full;
                 } else {
@@ -3211,12 +3316,19 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
                     }
                 }
             } else {
-                batchInventory = await readIdentityInventory(collectionId, settings);
+                batchInventory = await readIdentityInventory(collectionId, settings, bookkeeping);
+            }
+            // A pass that ended early planned more than it wrote. When every write is
+            // accounted for, the ledger is finished for exactly those.
+            if (outcomeKnown && identityLedger.pending && attemptedHashes.length < identityLedger.pending.insertHashes.length) {
+                const written = new Set(attemptedHashes);
+                identityLedger.pending = { ...identityLedger.pending,
+                    insertHashes: identityLedger.pending.insertHashes.filter(hash => written.has(String(hash))) };
             }
             ledgerFinished = await finishIdentityLedger(identityLedger, identityReconciliation, identityGroups, batchInventory);
-            if (!ledgerFinished) {
+            if (!ledgerFinished && outcomeKnown) {
                 console.warn('VectHare: Identity ledger remains dirty; incomplete indexed evidence');
-            } else if (chunksCreated > 0) {
+            } else if (ledgerFinished && chunksCreated > 0) {
                 // A group written this pass can supersede an indexed one (appended
                 // messages re-open the last batch/turn). Its old vector is removed by
                 // the reverse cleanup, which is otherwise throttled to every 5 min;
@@ -3240,9 +3352,9 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             try {
                 const present = identityLedger ? batchInventory
                     : await readInventoryForHashes(collectionId, settings, attemptedHashes, async () => {
-                        const saved = await getSavedHashes(collectionId, settings, false, getStopSignal());
+                        const saved = await getSavedHashes(collectionId, settings, false, bookkeeping);
                         return new Map(saved.map(hash => [String(hash), []]));
-                    });
+                    }, bookkeeping);
                 if (attemptedHashes.every(hash => present.has(hash))) {
                     for (const hash of attemptedHashes) existingHashes.add(hash);
                     runCache.plan = {
@@ -3258,16 +3370,15 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             }
         }
 
-        if (itemsFailed > 0) {
-            console.warn(`VectHare: Sync completed with ${itemsFailed} failed items out of ${itemsProcessed}`);
-        }
-
         return {
             remaining: queue.size + itemsFailed,
             messagesProcessed: itemsProcessed,
             chunksCreated,
             groupsCompleted,
             itemsFailed,
+            lastFailure,
+            waiting,
+            retriedOnly,
             total: groupedItems.length // R7: whole-collection group count for progress display
         };
     } catch (error) {
@@ -3284,7 +3395,11 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
             if (bypassAutoSync) throw error;
             return syncDeferred();
         }
-        console.error('VectHare: Sync failed', error);
+        // Stop is not a failure.
+        if (isVectorizationStopped()) console.info('VectHare: Sync stopped');
+        else if (!RUN_ENDING.has(error?.code)) console.error('VectHare: Sync failed', error);
+        // Nobody is waiting on an automatic pass: the next chat event tries again.
+        if (RUN_ENDING.has(error?.code) && !bypassAutoSync) return syncDeferred();
         throw error;
     } finally {
         syncBlocked = false;
@@ -5229,6 +5344,21 @@ async function rearrangeChatWithinDeadline(chat, settings, type, isCurrentRun, c
 }
 
 /**
+ * VH-151: sets the panel's bar and counters to what the database holds now.
+ * @returns {Promise<string|null>} "78 of 152 are stored", or null when it could not be read
+ */
+async function showStoredProgress(collectionId, runId) {
+    const status = await Promise.race([
+        checkUnfinishedVectorization(extension_settings?.vecthare, collectionId),
+        new Promise(resolve => setTimeout(resolve, 10000, null)),
+    ]).catch(() => null);
+    if (!status || !progressTracker.isCurrentRun(runId)) return null;
+    const done = status.total - status.pending;
+    progressTracker.setStoredTotals(done, status.total);
+    return `${done} of ${status.total} are stored`;
+}
+
+/**
  * Vectorizes entire chat
  * @param {object} settings VectHare settings
  * @param {number} batchSize Batch size
@@ -5239,6 +5369,15 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
     let progressShown = false;
     let runId = null;
     let runLease = null; // 8C: held for the whole run, renewed every batch
+    let runCollectionId = null;
+    /** Ends the panel's run with what the database holds, not with what the run hoped for. */
+    const endPanel = async (success, message) => {
+        if (!progressShown || !progressTracker.isCurrentRun(runId)) return;
+        resetControlState(); // the run is over: Stop must not cancel this last read
+        progressTracker.updateDisplay('Checking what is stored…');
+        const stored = await showStoredProgress(runCollectionId, runId);
+        progressTracker.complete(success, stored ? `${message}. ${stored}` : message, runId);
+    };
     try {
         // VectHare+: Manual Sync Chat / Continue always runs, regardless of the
         // per-collection auto-sync toggle - auto-sync gating applies ONLY to
@@ -5292,6 +5431,9 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
             vectorizeRunActive = false;
             return;
         }
+
+        runCollectionId = binding.collectionId;
+        await settleInserts(binding.collectionId, settings, getStopSignal(), { leased: true });
 
         // Resolve the original model/grouping for this collection before any
         // health check or embedding. No global settings are changed.
@@ -5430,9 +5572,13 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
 
         // Count the grouped units actually used by synchronization.
         // Progress total only: a failed ledger read must not abort Sync here.
-        const totalGroups = await collectCurrentChatGroups(target.messages, settings,
-            binding.collectionId).then(items => items.length,
-            () => collectGroupedItems(target.messages, settings).length);
+        const runGroups = await collectCurrentChatGroups(target.messages, settings,
+            binding.collectionId).catch(() => collectGroupedItems(target.messages, settings));
+        const totalGroups = runGroups.length;
+        // VH-151: a run that continues starts at what is stored, not at 0.
+        const storedBefore = await getSavedHashes(binding.collectionId, settings, false, getStopSignal())
+            .then(hashes => new Set(hashes.map(String)), () => new Set());
+        const groupsBefore = runGroups.filter(item => storedBefore.has(String(item.hash))).length;
         const progressUnit = !settings.chunking_strategy || settings.chunking_strategy === 'per_message'
             ? 'Messages' : 'Message groups';
         // #33: this run's id; a later operation taking over the panel makes our
@@ -5443,25 +5589,29 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
         // global selection.
         progressTracker.setRunSettings(describeEffectiveSettings(settings),
             resolvedSync?.config ? 'from this collection\'s saved configuration' : 'as chosen for this new collection');
+        progressTracker.setStoredTotals(groupsBefore, totalGroups);
         progressTracker.stats.groupsCompletedThisRun = 0;
         progressTracker.stats.monotonic = true; // S2: the bar never moves backwards in a run
         progressShown = true;
 
         let finished = false;
         let iteration = 0;
-        let processedCount = 0;
         let totalChunks = 0;
         let transientBlockCount = 0; // VectHare+: consecutive transient-block counter
         let consecutiveFailingIterations = 0; // VectHare+ R6: all-fail loop guard
         let writesNotReadBack = 0; // VH-094
         let previousRemaining = null;
+        let lastFailure = null;
+        let dropsInARow = 0;
+        // The user asked for this run: what failed earlier is tried again now.
+        failedSyncHashes.delete(binding.collectionId);
 
         // VectHare+: wire Pause/Resume/Stop controls into the progress panel
         resetControlState();
         progressTracker.setControls({
             onPause: () => {
                 pauseVectorization();
-                progressTracker.markPaused(`Paused after ${processedCount} processed — all completed vectors are saved`);
+                progressTracker.markPaused('Paused. The message in progress is finished and saved; Resume goes on from there');
                 // R9: remember when we paused so ETA/elapsed stay honest on resume
                 progressTracker._pausedAt = Date.now();
                 vhLog('VectHare: Vectorization paused');
@@ -5495,6 +5645,7 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
                 vhLog('VectHare: Vectorization resumed — continuing from last completed item');
             },
             onStop: () => {
+                if (!vectorizeRunActive) return; // already over: must not cancel what comes next
                 stopVectorization();
                 // R7 (user feedback): stopping must DRAIN the in-flight embedding
                 // request before the run ends, so there is an unavoidable short
@@ -5504,20 +5655,22 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
                 // R10: swap the ETA for "stopping…" and hold it there (tracker
                 // computes ETA each tick; isStopping overrides it).
                 progressTracker.isStopping = true;
-                // R13: the in-flight request is now CANCELLED (AbortSignal), not
-                // drained - stop is effectively instant.
-                progressTracker.updateDisplay('⏹ Stopping - cancelling the in-flight request...');
-                // R13 wording: request is aborted; for server-side sources the
-                // server MAY still finish that single request in the background,
-                // which is harmless - it writes a valid chunk the next sync's
-                // hash diff reconciles. Nothing partial can ever be written.
-                toastr.info('Stopping - the in-flight request is being cancelled. Everything completed is saved. The run ends immediately.', 'VectHare');
-                vhLog('VectHare: Vectorization stop requested (in-flight request aborted)');
+                // VH-149: the server is told to finish the text it is on and save it.
+                progressTracker.updateDisplay('⏹ Stopping - saving what is already embedded...');
+                toastr.info('Stopping. What is already embedded is being saved.', 'VectHare');
+                vhLog('VectHare: Stop requested; the server finishes the text in progress and saves it');
             },
         });
 
         // P1: the plan is made once and reused by later batches while nothing changes.
         const runCache = {};
+        const liveBatch = () => {
+            const live = extension_settings?.vecthare;
+            return live ? { size: getSyncBatchSize({ ...live, source: settings.source }), insert: live.insert_batch_size } : null;
+        };
+        let lastBatch = liveBatch();
+        vhLog(`VectHare: Sync started: ${groupsBefore}/${totalGroups} ${progressUnit.toLowerCase()} already stored, up to ${batchSize} per batch, ` +
+            `${settings.source || 'transformers'} -> ${settings.vector_backend || 'standard'} ${binding.collectionId}`);
         while (!finished) {
             if (!isChatTargetCurrent(target, binding.collectionId)) throw new ChatSwitchStop();
             if (isGenerating()) {
@@ -5545,8 +5698,8 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
             // The next sync (manual, auto-sync, or resume-on-load) continues from here.
             if (isVectorizationStopped()) {
                 lastRunStoppedByUser = true; // R9: suppress the follow-up resume nag
-                progressTracker.complete('stopped', `Stopped after ${processedCount} processed — work kept, continue anytime via Vectorize Chat`, runId);
-                toastr.info('Vectorization stopped. Every completed vector is saved and syncing will continue from this point.', 'VectHare');
+                await endPanel('stopped', 'Stopped');
+                toastr.info('Vectorization stopped. Everything stored is kept; press Sync Chat to continue.', 'VectHare');
                 vectorizeRunActive = false;
                 resetControlState();
                 return;
@@ -5558,13 +5711,33 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
                 lost.code = 'VH_LEASE_LOST';
                 throw lost;
             }
-            // VectHare+: bypassAutoSync=true - the run was explicitly started by
-            // the user (Sync Chat / Continue button); synchronizeChat's autoSync
-            // gate must not block a manual run.
-            // VectHare+ (restored + improved): bypassAutoSync=true - the run was
-            // explicitly started by the user (Sync Chat / Continue button), so
-            // synchronizeChat's autoSync gate must not block a manual run.
-            const result = await synchronizeChat(settings, batchSize, true, validatedManualSync, capturedConfig, runCache);
+            // Insert Batch Size moved during the run: this batch uses the new value.
+            // (Messages per Batch cannot change: it decides what each chunk holds.)
+            const nowBatch = liveBatch();
+            if (nowBatch && (nowBatch.size !== lastBatch?.size || nowBatch.insert !== lastBatch?.insert)) {
+                lastBatch = nowBatch;
+                batchSize = nowBatch.size;
+                settings.insert_batch_size = nowBatch.insert;
+                settings.insert_batch_size_set = true;
+                progressTracker.log(`Batch size changed to ${batchSize}`);
+                progressTracker.setRunSettings({ ...describeEffectiveSettings(settings), 'Embedding batch': batchSize }, 'batch size changed during this run');
+                vhLog(`VectHare: Batch size changed to ${batchSize} for the next batches`);
+            }
+            // bypassAutoSync=true: the run was explicitly started by the user
+            // (Sync Chat / Continue), so the auto-sync switch does not block it.
+            let result;
+            try {
+                result = await synchronizeChat(settings, batchSize, true, validatedManualSync, capturedConfig, runCache);
+                dropsInARow = 0;
+            } catch (error) {
+                // The connection dropped between two inserts (reading back, bookkeeping).
+                // Every pass starts from what is stored, so it can simply be done again.
+                if (!isNetworkFailure(error) || isVectorizationStopped() || ++dropsInARow > 3) throw error;
+                console.warn('VectHare: The connection to SillyTavern dropped; waiting for it to come back');
+                if (!await waitForConnection()) throw new ConnectionLostError(`The connection to SillyTavern was lost (${error.message})`);
+                runCache.plan = null;
+                continue;
+            }
             if (!isChatTargetCurrent(target, binding.collectionId)) throw new ChatSwitchStop();
             // A brand-new collection gets its identity ledger in the first pass,
             // and its saved configuration records that (identityLedger: 1). The
@@ -5595,11 +5768,11 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
             if (iterationAttempts > 0 && iterationSuccesses === 0) {
                 consecutiveFailingIterations++;
                 if (consecutiveFailingIterations >= 10) {
-                    progressTracker.complete(false,
-                        `Giving up after 10 consecutive failed batches (~${iterationAttempts} failures in the last one). Completed vectors are saved; failed items will attempt again on the next sync.`,
-                        runId);
+                    if (result.lastFailure) progressTracker.addError(result.lastFailure);
+                    await endPanel(false, 'Gave up after 10 batches in a row stored nothing');
                     toastr.error(
-                        'Vectorization stopped: embedding requests kept failing for the remaining items. Everything completed so far is saved and resumable.',
+                        'Vectorization stopped: the remaining chunks keep failing. Everything stored is kept; press Sync Chat to try again.' +
+                        (result.lastFailure ? ` Last error: ${String(result.lastFailure).slice(0, 300)}` : ''),
                         'VectHare', { timeOut: 15000 }
                     );
                     console.warn(`VectHare: Aborting run - 10 consecutive iterations with zero successful chunk inserts`);
@@ -5619,9 +5792,7 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
                 previousRemaining !== null && result.remaining >= previousRemaining) {
                 writesNotReadBack++;
                 if (writesNotReadBack >= 3) {
-                    progressTracker.complete(false,
-                        'Stopped: chunks were written but could not be read back from the vector store.',
-                        runId);
+                    await endPanel(false, 'Stopped: chunks were written but could not be read back from the vector store');
                     toastr.error(
                         `Vectorization stopped: VectHare stored chunks, but reading the collection back still shows ${result.remaining} of ${result.total} missing. ` +
                         'The vector store saves and reads in different places. Check that the Similharity plugin is the version that comes with this VectHare, then try again.',
@@ -5647,7 +5818,7 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
             if (result.remaining === -1) {
                 transientBlockCount++;
                 if (transientBlockCount >= 30) {
-                    progressTracker.complete(false, 'Blocked for 30s - giving up (collection/chat state unchanged?). Work completed so far is saved.', runId);
+                    await endPanel(false, 'Stopped: this chat could not be worked on for 30 seconds');
                     toastr.warning('Vectorization was blocked for 30 seconds and has been stopped. Everything completed so far is saved and resumable.', 'VectHare');
                     vectorizeRunActive = false;
                     resetControlState();
@@ -5659,25 +5830,25 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
             transientBlockCount = 0;
 
             // The denominator follows the current grouping snapshot.
+            const storedNow = result.total - result.remaining - (result.waiting || 0);
             progressTracker.stats.totalItems = result.total;
-            progressTracker.updateEmbeddingProgress(result.total - result.remaining, result.total);
+            progressTracker.updateEmbeddingProgress(storedNow, result.total);
 
-            finished = result.remaining <= 0;
+            // What is left has failed twice in this run: more of the same is no use.
+            finished = result.remaining <= 0 || (result.retriedOnly && result.chunksCreated === 0);
+            if (result.lastFailure) lastFailure = result.lastFailure;
             iteration++;
 
-            processedCount += result.messagesProcessed;
             totalChunks += result.chunksCreated;
             progressTracker.stats.groupsCompletedThisRun += result.groupsCompleted;
 
             progressTracker.updateProgress(
-                result.total - result.remaining,
-                result.remaining > 0
-                    ? phaseText('Embedding', result.total - result.remaining, result.total)
+                storedNow,
+                !finished
+                    ? phaseText('Embedding', storedNow, result.total)
                     : 'Finalizing...'
             );
             progressTracker.updateChunks(totalChunks);
-
-            vhLog(`VectHare: Vectorization iteration ${iteration}, ${result.remaining > 0 ? result.remaining + ' remaining' : 'complete'} (${result.chunksCreated} chunks this batch)`);
 
         }
 
@@ -5698,12 +5869,17 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
 
         vectorizeRunActive = false;
         resetControlState();
-        progressTracker.complete(true, `Completed ${progressTracker.stats.groupsCompletedThisRun} ${progressUnit.toLowerCase()} this run (${totalChunks} chunks written)`, runId);
+        const waiting = pendingSyncFailures(binding.collectionId);
+        if (waiting.count > 0) {
+            if (lastFailure) progressTracker.addError(lastFailure);
+            await endPanel(false, `Finished, but ${waiting.count} chunk(s) could not be stored`);
+        } else {
+            progressTracker.complete(true, `Completed ${progressTracker.stats.groupsCompletedThisRun} ${progressUnit.toLowerCase()} this run (${totalChunks} chunks written)`, runId);
+        }
         // Phase 1: make this run's registry/binding/annotation changes durable.
         await flushVectHareStore().catch(error =>
             console.error('VectHare: Collection metadata could not be saved:', error));
         // VH-078: say so when some messages could not be stored (they are on retry back-off).
-        const waiting = pendingSyncFailures(binding.collectionId);
         if (waiting.count > 0) {
             const minutes = Math.max(1, Math.ceil(((waiting.retryAt || Date.now()) - Date.now()) / 60000));
             toastr.warning(`Chat vectorized, but ${waiting.count} chunk(s) could not be stored. ` +
@@ -5712,7 +5888,7 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
         } else {
             toastr.success('Chat vectorized successfully', 'VectHare');
         }
-        vhLog(`VectHare: ✅ Vectorization complete after ${iteration} iterations`);
+        vhLog(`VectHare: Sync finished: ${totalChunks} chunk(s) stored in ${iteration} batch(es)`);
         // F8: scenes are never retired by Sync; mark the ones whose messages changed.
         try {
             const { refreshSceneStaleness } = await import('./scenes.js');
@@ -5740,30 +5916,44 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
             }
         }
         return { success: true, chunkCount: totalChunks, indexedChunkCount };
-    } catch (error) {
+    } catch (caught) {
+        const error = isNetworkFailure(caught) && caught.code !== 'VH_CONNECTION_LOST'
+            ? new ConnectionLostError(`The connection to SillyTavern was lost (${caught.message})`) : caught;
         const wasStopped = isVectorizationStopped(); // a Stop cancels reads too
         vectorizeRunActive = false;
         resetControlState(); // Never let pause/stop flags leak into the next run.
         if (wasStopped && !(error instanceof ChatSwitchStop)) {
             lastRunStoppedByUser = true;
-            if (progressShown) progressTracker.complete('stopped', 'Stopped - completed work is saved', runId);
-            toastr.info('Vectorization stopped. Everything completed is saved.', 'VectHare');
+            await endPanel('stopped', 'Stopped');
+            toastr.info('Vectorization stopped. Everything stored is kept; press Sync Chat to continue.', 'VectHare');
+            return;
+        }
+        if (RUN_ENDING.has(error?.code)) {
+            console.warn('VectHare: Sync stopped:', error.message);
+            if (progressShown) progressTracker.addError(error.message);
+            if (error.code === 'VH_NO_PROGRESS') {
+                await endPanel(false, 'Stopped: the embedding server does not respond');
+            } else if (progressShown) {
+                progressTracker.complete('stopped', `Stopped: the connection to SillyTavern was lost. At least ` +
+                    `${progressTracker.stats.processedItems} of ${progressTracker.stats.totalItems} are stored`, runId);
+            }
+            toastr.error(`${error.message}. Everything stored is kept; press Sync Chat to continue.`, 'VectHare: Sync stopped', { timeOut: 0, extendedTimeOut: 0 });
             return;
         }
         if (error?.code === 'VH_LEASE_LOST') {
-            if (progressShown) progressTracker.complete('stopped', 'Stopped - another tab took over this chat', runId);
+            await endPanel('stopped', 'Stopped: another tab took over this chat');
             toastr.info(error.message, 'VectHare');
             return;
         }
         if (error instanceof ChatSwitchStop) {
-            if (progressShown) progressTracker.complete('stopped', 'Stopped because you switched chats — completed vectors saved', runId);
+            if (progressShown) progressTracker.complete('stopped', `Stopped because you switched chats. ${progressTracker.stats.processedItems} of ${progressTracker.stats.totalItems} are stored`, runId);
             toastr.info('Vectorization stopped because you switched chats. Completed vectors are saved; return to the original chat to continue.', 'VectHare');
             console.info('VectHare: Vectorization stopped after chat switch; completed vectors preserved');
             return;
         }
         console.error('VectHare: Failed to vectorize all', error);
         progressTracker.addError(error.message);
-        progressTracker.complete(false, 'Vectorization failed', runId);
+        await endPanel(false, 'Vectorization failed');
         if (error?.code === 'VH_STALE_CHAT_VIEW') {
             toastr.warning(error.message, 'VectHare', { timeOut: 15000 }); // VH-081
         } else if (/original configuration missing/.test(error.message)) {
@@ -6330,9 +6520,8 @@ async function repairChatVectorsImpl(settings, batchSize, embeddedMode, ctx) {
             onStop: () => {
                 stopVectorization();
                 progressTracker.isStopping = true;
-                // R13: in-flight request is cancelled, not drained
-                progressTracker.updateDisplay('⏹ Stopping - cancelling the in-flight request...');
-                notify('info', 'Stopping repair - the in-flight request is cancelled. Completed fixes are saved; nothing is ever partially saved.', 'VectHare');
+                progressTracker.updateDisplay('⏹ Stopping - finishing the chunk in progress...');
+                notify('info', 'Stopping repair. The chunk in progress is finished and saved; completed fixes are kept.', 'VectHare');
             },
         });
 
@@ -6714,21 +6903,35 @@ export async function checkUnfinishedVectorization(settings, collectionIdOverrid
         // Match Sync Chat's message preparation, grouping and raw-text hashes -
         // with the chat's own saved chunking, as Sync uses it (VH-110).
         let statusSettings = settings;
+        let cleaning = {};
         try {
-            statusSettings = withSavedChatChunking(settings, await readInitialVectorizationConfig(collectionId, readSettings));
+            const saved = await readInitialVectorizationConfig(collectionId, readSettings);
+            statusSettings = withSavedChatChunking(settings, saved);
+            if (saved.config?.textCleaning) {
+                cleaning = { __collectionCleaningPatterns: saved.config.textCleaning.applied ? saved.config.textCleaning.activePatterns : [] };
+            }
         } catch { /* no saved settings readable: today's settings, as before */ }
         const groupedItems = await collectCurrentChatGroups(target.messages, statusSettings,
             collectionId, true);
         if (!isChatTargetCurrent(target, collectionId)) return null;
-        const pending = groupedItems.filter(
-            item => !existingHashes.has(String(item.hash))
-        ).length;
+        const missing = new Set(groupedItems.map(item => String(item.hash)).filter(hash => !existingHashes.has(hash)));
+        // Messages with no text left after cleaning are never stored: not pending.
+        if (missing.size) {
+            const prepared = await collectCurrentChatGroups(target.messages,
+                { ...statusSettings, ...cleaning, keyword_extraction_level: 'off' }, collectionId);
+            if (!isChatTargetCurrent(target, collectionId)) return null;
+            for (const item of prepared) if (!String(item.text ?? '').trim()) missing.delete(String(item.hash));
+        }
+        const pending = groupedItems.filter(item => missing.has(String(item.hash))).length;
 
         // VH-061: a collection from before 13.31 (no saved settings) is marked.
-        let needsRevectorizing = false;
+        let needsRevectorizing = false, interrupted = false;
         if (existingHashes.size) {
             try {
                 needsRevectorizing = (await readInitialVectorizationConfig(collectionId, settings)).status === 'missing';
+                // An interrupted first run is Sync's to finish (or to explain).
+                interrupted = needsRevectorizing && firstInsertInterrupted(collectionId);
+                if (interrupted) needsRevectorizing = false;
             } catch { /* unknown: no mark */ }
         }
         return {
@@ -6737,6 +6940,7 @@ export async function checkUnfinishedVectorization(settings, collectionIdOverrid
             total: groupedItems.length,
             storedChunks: existingHashes.size,
             needsRevectorizing,
+            interrupted,
         };
     } catch (error) {
         console.warn('VectHare: Could not check for unfinished vectorization:', error.message);

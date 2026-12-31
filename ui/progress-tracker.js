@@ -133,7 +133,8 @@ export class ProgressTracker {
                     : `Saved group progress: ${done}/${total} groups · ${result.pending} pending`)
                 : 'No eligible message groups in this chat') +
               // VH-061
-              (result.needsRevectorizing ? ' · needs re-vectorizing (made by an older VectHare; press Vectorize)' : '')
+              (result.needsRevectorizing ? ' · needs re-vectorizing (made by an older VectHare; press Vectorize)' : '') +
+              (result.interrupted ? ' · the first run was interrupted; press Sync Chat to continue' : '')
             : unavailableMessage;
         if (this.elements?.statLabel) this.elements.statLabel.textContent = result ? 'Message groups' : 'Progress';
         if (this.elements?.time) this.elements.time.textContent = '—';
@@ -569,14 +570,25 @@ export class ProgressTracker {
         this.updateDisplay(line);
     }
 
+    /** VH-151: the numbers just read from the database, whatever was shown before. */
+    setStoredTotals(done, total) {
+        this.stats.lastPercent = 0;
+        this.stats.partialUnits = 0;
+        this.stats.weightedPercent = null;
+        this.stats.totalItems = this.stats.totalChunksToEmbed = total;
+        this.stats.processedItems = this.stats.embeddedChunks = done;
+        this.updateDisplay();
+    }
+
     /**
-     * S2: units (groups) of the current batch that are already embedded, so the
-     * bar moves inside a batch and not only once per batch.
-     * @param {number} units Fractional units finished in this batch
+     * VH-151: units (groups) known to be stored right now, also inside a batch.
+     * The bar, the "n / N" counter and the status line all follow this number.
+     * @param {number} units Stored units of the whole chat
      */
-    setPartialUnits(units) {
-        const value = Number(units);
-        this.stats.partialUnits = Number.isFinite(value) && value > 0 ? value : 0;
+    setSavedUnits(units) {
+        const value = Math.min(Math.max(Math.floor(Number(units) || 0), 0), this.stats.totalItems || Infinity);
+        this.stats.processedItems = value;
+        this.stats.partialUnits = Math.max(0, value - (this.stats.embeddedChunks || 0));
         this.updateDisplay();
     }
 
@@ -693,8 +705,8 @@ export class ProgressTracker {
      * Update current item being processed (e.g., "Message 3, Chunk 2/5")
      * @param {string} text - Current item description
      */
-    updateCurrentItem(text) {
-        if (text) this.log(text);
+    updateCurrentItem(text, { log = true } = {}) {
+        if (text && log) this.log(text);
         // PERF: Use cached element references
         const el = this.elements?.current;
         const textEl = this.elements?.currentText;
@@ -1053,7 +1065,7 @@ export class ProgressTracker {
         // to "Processing chunks..." two seconds after Stop was pressed.
         const status = statusOverride
             || (this.isComplete && this.terminalStatus)
-            || (this.isStopping ? '⏹ Stopping - waiting for the in-flight embedding to finish...' : this.currentStatus || this.generateStatusMessage());
+            || (this.isStopping ? '⏹ Stopping - saving what is already embedded...' : this.currentStatus || this.generateStatusMessage());
         if (els.status) els.status.textContent = status;
 
         // Unknown saved status must not appear as verified 0% or 0/0.
