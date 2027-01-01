@@ -1,4 +1,5 @@
 import { vhLog } from '../utils/log.js';
+import { isMemoryMessage } from './chat-messages.js';
 import AsyncUtils from '../utils/async-utils.js';
 /**
  * ============================================================================
@@ -1979,7 +1980,7 @@ export async function loadCollectionChunks(collectionId, settings) {
 
             // Find message by hash
             const message = chat.find(msg => {
-                if (!msg.mes || msg.is_system) return false;
+                if (!msg.mes || !isMemoryMessage(msg)) return false;
                 const msgText = substituteParams(msg.mes);
                 return getStringHash(msgText) === hash;
             });

@@ -141,8 +141,9 @@ export async function purgeDeletedChatCollection(collectionId, settings, options
             // VH-048: Standard keeps one copy per model - use the collection's own.
             const backendSettings = await withCollectionModelForStandard(id,
                 { ...settings, vector_backend: store.backend, source: store.source });
-            if (!await purgeVectorIndex(id, backendSettings)) {
-                return kept('the backend did not confirm the purge');
+            const diagnostics = {};
+            if (!await purgeVectorIndex(id, backendSettings, { diagnostics })) {
+                return kept(diagnostics.reason || 'the backend did not confirm the purge');
             }
             // VH-025 (#27): an acknowledged purge is not proof of deletion. The
             // tracking is only removed once the store's saved settings are gone.

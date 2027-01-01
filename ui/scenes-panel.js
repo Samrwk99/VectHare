@@ -19,6 +19,7 @@ import {
     clearAllScenes,
     getClosedScenes,
 } from '../core/scenes.js';
+import { isMemoryMessage } from '../core/chat-messages.js';
 import { getContext } from '../../../../extensions.js';
 import { eventSource } from '../../../../../script.js';
 
@@ -48,7 +49,7 @@ function getScenePreview(scene) {
 
     const messages = chat.slice(scene.start, scene.end + 1);
     const previewMessages = messages
-        .filter(m => m.mes && !m.is_system)
+        .filter(m => m.mes && isMemoryMessage(m))
         .slice(0, 3)
         .map(m => `${m.name}: ${m.mes.substring(0, 100)}${m.mes.length > 100 ? '...' : ''}`);
 

@@ -31,6 +31,7 @@ import { saveSettingsDebounced, getRequestHeaders, chat_metadata } from '../../.
 import { getChatUUID } from '../core/chat-vectorization.js';
 import { callGenericPopup, POPUP_TYPE } from '../../../../popup.js';
 import { openTextCleaningManager } from './text-cleaning-manager.js';
+import { isMemoryMessage } from '../core/chat-messages.js';
 import { getNewCollectionDefaults, clampBatchSize, getCleaningPatternsFor } from '../core/collection-defaults.js';
 import { openTextViewer } from './text-viewer.js';
 
@@ -2296,7 +2297,7 @@ function handleChatFileUpload(e) {
                     }
 
                     // Skip system messages and lines without content
-                    if (parsed.is_system) continue;
+                    if (parsed.is_system && !isMemoryMessage(parsed)) continue;
                     if (!parsed.mes && !parsed.text && !parsed.content) continue;
 
                     // Normalize message format

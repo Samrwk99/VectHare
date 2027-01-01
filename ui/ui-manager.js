@@ -25,7 +25,7 @@ import { openSearchDebugModal, getLastSearchDebug } from './search-debug.js';
 import { openTextCleaningManager } from './text-cleaning-manager.js';
 import { resetBackendHealth } from '../backends/backend-manager.js';
 import { getHealthIndicatorHtml, getHealthModalHtml, initializeHealthDashboard, checkBackendHealth } from './health-dashboard.js';
-import { getChatCollectionId } from '../core/chat-vectorization.js';
+import { getChatCollectionId, flagImmediateReverseSync } from '../core/chat-vectorization.js';
 import { isCollectionEnabled, isCollectionAutoSyncEnabled, keepDecayOfExistingCollections } from '../core/collection-metadata.js';
 import { getProviderSpecificParams } from '../backends/provider-params.js';
 import { describeContextLine } from '../core/context-line.js';
@@ -805,6 +805,12 @@ export function renderSettings(containerId, settings, callbacks) {
                                 <span>Apply "Alter Outgoing Prompt" Regex to Memories</span>
                             </label>
                             <small class="vecthare_hint">Runs your prompt regex scripts on recalled chat and lorebook memories, the same way they run on the prompt. Stored memories are not changed.</small>
+
+                            <label class="checkbox_label" for="vecthare_keep_hidden_messages" style="margin-top: 12px;">
+                                <input id="vecthare_keep_hidden_messages" type="checkbox" class="checkbox" />
+                                <span>Keep Hidden Messages in Memory</span>
+                            </label>
+                            <small class="vecthare_hint">Messages you hide (/hide) stay in the chat's memories and can still be recalled. Off: they are removed. A change takes effect at the chat's next sync.</small>
 
                             <div class="vecthare_info" style="margin-top: 16px; padding: 8px 12px; border-radius: 4px; background: var(--SmartThemeBlurTintColor); font-size: 0.85em;">
                                 <i class="fa-solid fa-info-circle"></i>
@@ -2940,6 +2946,15 @@ function bindSettingsEvents(settings, callbacks) {
             settings.include_keywords_in_rag_context = $(this).prop('checked');
             applySettingsSnapshot(settings);
             saveSettingsDebounced();
+        });
+
+    $('#vecthare_keep_hidden_messages')
+        .prop('checked', settings.keep_hidden_messages === true)
+        .on('change', function() {
+            settings.keep_hidden_messages = $(this).prop('checked');
+            applySettingsSnapshot(settings);
+            saveSettingsDebounced();
+            flagImmediateReverseSync(); // the next sync compares the whole chat again
         });
 
     // Dedup Depth is not used while "Skip memories already in context" is on.

@@ -158,6 +158,7 @@ const defaultSettings = {
     rag_context: '',      // Natural language context shown before all RAG content
     rag_xml_tag: '',      // XML tag to wrap all RAG content (e.g., "retrieved_context")
     include_keywords_in_rag_context: false,
+    keep_hidden_messages: false, // Messages hidden with /hide stay in the chat's memories
 
     // Collection-level metadata (managed by collection-metadata.js)
     collections: {},

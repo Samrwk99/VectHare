@@ -18,6 +18,7 @@ import { settleInserts, isNetworkFailure, waitForConnection, ConnectionLostError
 import { getModelField } from './providers.js';
 import { getStringHash as calculateHash, waitUntilCondition, onlyUnique, uuidv4 } from '../../../../utils.js';
 import { isUnitStrategy, groupConversationTurns } from './chunking.js';
+import { isHiddenMessage, isMemoryMessage, keepsHiddenMessages } from './chat-messages.js';
 import { extractChatKeywords, extractBM25Keywords, byBoostedScore, uncappedScore } from './keyword-boost.js';
 import { cleanText } from './text-cleaning.js';
 import { stripGeneratedKeywordSuffix } from '../utils/keyword-suffix.js';
@@ -154,7 +155,8 @@ function chatViewKey(ctx = getContext()) {
     return owner && chatId ? JSON.stringify([owner.type, owner.id, chatId]) : null;
 }
 function messageSourceKey(message) {
-    if (!message || message.is_system) return null;
+    // (A hidden message is still one this tab has.)
+    if (!message || (message.is_system && !isHiddenMessage(message))) return null;
     const stamp = message.send_date;
     if (!((typeof stamp === 'number' && Number.isFinite(stamp)) || (typeof stamp === 'string' && stamp.trim()))) return null;
     return JSON.stringify([String(stamp), message.is_user ? 'user' : 'character', String(message.name || '')]);
@@ -168,7 +170,7 @@ function sendDateMs(stamp) {
 function newestSendDate(messages) {
     let newest = -Infinity;
     for (const message of messages || []) {
-        const at = message && !message.is_system ? sendDateMs(message.send_date) : null;
+        const at = message && (!message.is_system || isHiddenMessage(message)) ? sendDateMs(message.send_date) : null;
         if (at !== null && at > newest) newest = at;
     }
     return newest;
@@ -751,7 +753,7 @@ function collectGroupedItems(chat, settings, hashOnly = false, memberPositions =
     const allMessages = [];
     for (let i = 0; i < chat.length; i++) {
         const msg = chat[i];
-        if (msg.is_system) continue;
+        if (!isMemoryMessage(msg)) continue;
         const text = hashOnly ? getTextWithoutAttachments(msg)
             : cleanText(String(substituteParams(msg.mes)), settings.__collectionCleaningPatterns);
         allMessages.push({
@@ -860,7 +862,7 @@ function hasUnchangedMemberMessages(meta, chat) {
     if (!hashes || ids.length === 0 || hashes.length !== ids.length) return false;
     return ids.every((id, i) => {
         const msg = chat[id];
-        return msg && !msg.is_system &&
+        return isMemoryMessage(msg) &&
             String(getStringHash(getTextWithoutAttachments(msg))) === String(hashes[i]);
     });
 }
@@ -1504,7 +1506,7 @@ async function identityFingerprint(message, role, name) {
 
 async function describeIdentityMessages(chat) {
     return Promise.all(chat.map(async (message, position) => {
-        if (message.is_system) return null;
+        if (!isMemoryMessage(message)) return null;
         const role = message.is_user ? 'user' : 'character';
         const name = String(message.name || '');
         const fingerprint = await identityFingerprint(message, role, name);
@@ -3555,10 +3557,14 @@ function buildInContextView(chat, settings, contextLine) {
         messages = getRecentMessagesForDedup(chat, settings);
     }
     const hashes = new Set(messages.filter(message => message.mes).map(hashOf));
+    const keys = new Set([...hashes].map(String));
+    const hidden = keptHiddenMessages();
     return {
         mode,
         hashes,
-        keys: new Set([...hashes].map(String)),
+        keys,
+        hiddenKeys: new Set(hidden.filter(message => message.mes).map(message => String(hashOf(message))).filter(key => !keys.has(key))),
+        hiddenMessages: new Set(hidden),
         wholeOpenChat: mode === 'line' && !contextLine.limitReached,
         line: mode === 'line' ? contextLine.line : null,
         isOpenChat,
@@ -3566,11 +3572,29 @@ function buildInContextView(chat, settings, contextLine) {
     };
 }
 
+/** Hidden messages of the open chat that stay in memory (none while the option is off). */
+function keptHiddenMessages() {
+    if (!keepsHiddenMessages()) return [];
+    try { return (getContext().chat || []).filter(isHiddenMessage); } catch { return []; }
+}
+
+/** A memory of the open chat made from a hidden message, which SillyTavern does not send. */
+function isFromHiddenMessage(chunk, members, view) {
+    if (!view.hiddenMessages.size) return false;
+    const made = members ?? chunk.metadata?.containedHashes;
+    if (Array.isArray(made) && made.length) return made.some(hash => view.hiddenKeys.has(String(hash)));
+    if (view.hiddenKeys.has(String(chunk.hash))) return true;
+    const ids = Array.isArray(chunk.metadata?.messageIds) ? chunk.metadata.messageIds : [chunk.metadata?.messageId];
+    const live = getContext().chat || [];
+    return ids.some(id => Number.isInteger(id) && view.hiddenMessages.has(live[id]));
+}
+
 /** Why a memory is already in context (null: it is not). */
 function inContextReason(chunk, view) {
     const members = chunk.metadata?.messageHashes ?? chunk.messageHashes;
     const hasMembers = Array.isArray(members) && members.length > 0;
     if (view.mode === 'line' && view.isOpenChat(chunk.collectionId)) {
+        if (isFromHiddenMessage(chunk, hasMembers ? members : null, view)) return null;
         if (view.wholeOpenChat) return 'Context limit not reached: this whole chat is in context';
         if (view.hashes.has(chunk.hash)) return 'Its message is inside the context line';
         if (hasMembers) {
@@ -3683,7 +3707,8 @@ async function queryAndMergeCollections(activeCollections, queryText, settings, 
 
     // PERF: Build hash-to-message Map once for O(1) lookups instead of O(n) find() per chunk
     const chatHashMap = new Map();
-    for (const msg of chat) {
+    // SillyTavern leaves hidden messages out of the chat it hands over here.
+    for (const msg of [...chat, ...keptHiddenMessages()]) {
         if (msg.mes) {
             // R22: raw-text hash - must match the storage-side formula, or the
             // text-fallback lookup silently misses macro-containing messages
@@ -5567,7 +5592,7 @@ export async function vectorizeAll(settings, batchSize, includeIndexedCount = fa
 
         // A backend health check may have completed after a chat switch.
         if (!isChatTargetCurrent(target, binding.collectionId)) throw new ChatSwitchStop();
-        const totalMessages = target.messages.filter(x => !x.is_system).length;
+        const totalMessages = target.messages.filter(isMemoryMessage).length;
 
         // VectHare+ FIX: empty chat previously ran a full "cycle" and produced a
         // nonsense success ("Vectorized 0 messages") plus a progress panel with

@@ -1150,6 +1150,11 @@ async function refreshCollectionsNow(options = {}) {
     options.onPhase?.("Discovering collections…");
     browserState.collections = await loadAllCollections(browserState.settings, true,
         { readOnly: true, onProgress: options.onProgress });
+    // Renamed or paused while the list was being read.
+    for (const collection of browserState.collections) {
+      collection.name = getCollectionMeta(collection.id)?.displayName || collection.name;
+      collection.enabled = isCollectionEnabled(collection.registryKey || collection.id);
+    }
     sortNewestFirst();
 
     // Phase 2: refreshing the Browser no longer deletes "orphaned" metadata.
@@ -3008,6 +3013,7 @@ function openRenameDialog(collectionId, currentName) {
       const collection = browserState.collections.find((c) => c.id === id);
       if (collection) {
         collection.name = newName || collection.name; // Will refresh properly on next load
+        renderCollections(); // at once: the refresh below may have to wait for one that is running
       }
 
       closeRenameDialog();

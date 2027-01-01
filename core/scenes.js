@@ -31,6 +31,7 @@ import {
     deleteVectorItems,
     resolveEmbeddingSettingsForEdit,
 } from './core-vector-api.js';
+import { isMemoryMessage } from './chat-messages.js';
 import { getChatCollectionId, getTextWithoutAttachments } from './chat-vectorization.js';
 import { ensureChatBinding, recordChatStore, beginChatCollectionWrite, endChatCollectionWrite } from './collection-ids.js';
 import {
@@ -87,10 +88,10 @@ export function getCurrentCollectionId() {
  * @param {boolean} [substitute=true] - Resolve macros (display text) or keep raw (hashing)
  * @returns {string}
  */
-function buildSceneText(messages, start, end, substitute = true) {
+function buildSceneText(messages, start, end, substitute = true, counts = isMemoryMessage) {
     const sceneMessages = messages.slice(start, end + 1);
     return sceneMessages
-        .filter(msg => msg.mes && !msg.is_system)
+        .filter(msg => msg.mes && counts(msg))
         .map(msg => `${msg.name || 'Unknown'}: ${substitute ? substituteParams(msg.mes) : msg.mes}`)
         .join('\n\n');
 }
@@ -103,8 +104,8 @@ function buildSceneText(messages, start, end, substitute = true) {
  * @param {number} end - End index
  * @returns {number}
  */
-export function computeSceneHash(messages, start, end) {
-    const text = buildSceneText(messages, start, end, false);
+export function computeSceneHash(messages, start, end, counts = isMemoryMessage) {
+    const text = buildSceneText(messages, start, end, false, counts);
     return getStringHash(text);
 }
 
@@ -124,7 +125,7 @@ export function getContainedChunkHashes(messages, start, end) {
     const sceneMessages = messages.slice(start, end + 1);
 
     for (const msg of sceneMessages) {
-        if (msg.mes && !msg.is_system) {
+        if (msg.mes && isMemoryMessage(msg)) {
             hashes.push(getStringHash(getTextWithoutAttachments(msg)));
         }
     }
@@ -464,7 +465,8 @@ export function clearPendingScene() {
 // outdated scene is not injected and is shown with a "Re-create scene" action.
 // Nothing is rewritten automatically.
 
-const messageHashOf = msg => (msg?.mes && !msg.is_system
+const isVisibleMessage = msg => !!msg && !msg.is_system;
+const messageHashOf = (msg, counts) => (msg?.mes && counts(msg)
     ? String(getStringHash(getTextWithoutAttachments(msg))) : null);
 
 /**
@@ -473,12 +475,12 @@ const messageHashOf = msg => (msg?.mes && !msg.is_system
  * member or more than one possible run -> null (cannot be located).
  * @returns {{start: number, end: number}|null}
  */
-export function locateSceneMembers(messages, containedHashes) {
+export function locateSceneMembers(messages, containedHashes, counts = isMemoryMessage) {
     const wanted = Array.isArray(containedHashes) ? containedHashes.map(String) : [];
     if (!wanted.length || !Array.isArray(messages)) return null;
     const items = [];
     messages.forEach((msg, index) => {
-        const hash = messageHashOf(msg);
+        const hash = messageHashOf(msg, counts);
         if (hash !== null) items.push({ index, hash });
     });
     const runs = [];
@@ -496,9 +498,12 @@ export function locateSceneMembers(messages, containedHashes) {
  * @param {{hash: number|string, metadata: object}} scene Scene chunk
  */
 export function isSceneCurrent(messages, scene) {
-    const range = locateSceneMembers(messages, scene?.metadata?.containedHashes);
-    if (!range) return false;
-    return String(computeSceneHash(messages, range.start, range.end)) === String(scene.hash);
+    // Second: a scene made without the hidden messages between its own is still right
+    // after "Keep hidden messages in memory" is turned on.
+    return [isMemoryMessage, isVisibleMessage].some(counts => {
+        const range = locateSceneMembers(messages, scene?.metadata?.containedHashes, counts);
+        return !!range && String(computeSceneHash(messages, range.start, range.end, counts)) === String(scene.hash);
+    });
 }
 
 /** Whether a scene was marked outdated by the last check. */
@@ -559,7 +564,7 @@ export async function recreateScene(scene, settings, collectionId = getCurrentCo
     const messages = getContext()?.chat;
     if (!scene || !Array.isArray(messages)) return { success: false, error: 'No chat selected' };
     const meta = { ...(scene.metadata || {}), ...(getChunkMetadata(scene.hash, collectionId) || {}) };
-    const located = locateSceneMembers(messages, meta.containedHashes);
+    const located = locateSceneMembers(messages, meta.containedHashes) || locateSceneMembers(messages, meta.containedHashes, isVisibleMessage);
     const start = located ? located.start : meta.sceneStart;
     const end = located ? located.end : meta.sceneEnd;
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= messages.length) {

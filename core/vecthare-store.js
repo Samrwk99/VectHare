@@ -591,17 +591,27 @@ export async function reloadVectHareStore() {
             reason: `unsaved changes could not be written first (${error.message})` };
     }
 
+    // VH-171: what the user changes while the file is being read is kept. It used
+    // to be replaced by the older state just read, and then saved that way. The
+    // read takes its turn among this tab's writes, and is applied before the next.
     let result;
-    try {
+    const read = writeChain.then(async () => {
         result = await requestState('read');
+        if (result.status !== 'found') return;
+        // Applied in place (R18): references held elsewhere stay live.
+        applyInPlace(state, dirty && base
+            ? mergeOwnedDocuments(base, documentOf(state), result.state)
+            : normalizeState(result.state));
+        adoptServerDocument(result);
+    });
+    writeChain = read.catch(() => {});
+    try {
+        await read;
     } catch (error) {
         return { ...storeStatus(), reloaded: false, reason: error.message };
     }
 
     if (result.status === 'found') {
-        // Applied in place (R18): references held elsewhere stay live.
-        applyInPlace(state, normalizeState(result.state));
-        adoptServerDocument(result);
         announceStoreChanged();
         console.debug(`VectHare: Reloaded owned state (${state.registry.length} registered, ` +
             `${Object.keys(state.collections).length} collection records)`);

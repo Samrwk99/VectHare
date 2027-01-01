@@ -20,6 +20,7 @@
  */
 import { getContext } from '../../../../extensions.js';
 import { getStringHash } from '../../../../utils.js';
+import { isMemoryMessage } from './chat-messages.js';
 import { parseCollectionId, parseRegistryKey, COLLECTION_TYPES } from './collection-ids.js';
 
 const PLACEMENT = { USER_INPUT: 1, AI_OUTPUT: 2, WORLD_INFO: 5 };
@@ -82,7 +83,7 @@ function roleFromOpenChat(index, hash, fromOpenChat) {
     if (!fromOpenChat || hash == null || index == null) return null;
     const chat = getContext()?.chat;
     const message = Array.isArray(chat) ? chat[Number(index)] : null;
-    if (!message || message.is_system) return null;
+    if (!isMemoryMessage(message)) return null;
     return String(fingerprintOf(message)) === String(hash) ? (message.is_user ? 'user' : 'character') : null;
 }
 

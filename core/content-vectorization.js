@@ -43,6 +43,7 @@ import {
 } from './collection-ids.js';
 import { extractLorebookKeywords, extractTextKeywords, extractChatKeywords, extractBM25Keywords, EXTRACTION_LEVELS, DEFAULT_EXTRACTION_LEVEL, DEFAULT_BASE_WEIGHT } from './keyword-boost.js';
 import { cleanText, cleanMessages } from './text-cleaning.js';
+import { isMemoryMessage } from './chat-messages.js';
 import { getCleaningPatternsFor, getDefaultCleaningPreset, clampBatchSize, applyNewCollectionSettings, currentOriginChat } from './collection-defaults.js';
 import { progressTracker, describeEffectiveSettings } from '../ui/progress-tracker.js';
 import { extension_settings, getContext } from '../../../../extensions.js';
@@ -840,7 +841,7 @@ function prepareChatContent(rawContent, settings) {
     // Keep original source positions when filtering messages: chunk metadata
     // must not refer to the compacted array indices (issue #65).
     const indexedMessages = messages.map((message, sourceIndex) => ({ message, sourceIndex }))
-        .filter(({ message }) => message.mes && !message.is_system);
+        .filter(({ message }) => message.mes && isMemoryMessage(message));
     const validMessages = indexedMessages.map(({ message }) => message);
 
     // Apply text cleaning without changing source message objects or positions.
